@@ -47,12 +47,27 @@ def _random_ua() -> str:
     return random.choice(_USER_AGENTS)
 
 
+# --- SOCKS5 proxy (xray local) ---
+# yt-dlp/curl понимают socks5h://; python-socks/aiohttp-socks — только socks5:// (+ rdns).
+PROXY_URL = os.environ.get("PROXY_URL", "socks5h://127.0.0.1:10808")
+PROXY_ENABLED = os.environ.get("PROXY_ENABLED") == "1"
+
+
+def _aiohttp_proxy_url(url: str) -> tuple[str, dict]:
+    """Нормализует proxy URL для aiohttp-socks. Возвращает (url, from_url kwargs)."""
+    raw = (url or "").strip()
+    if raw.startswith("socks5h://"):
+        return "socks5://" + raw[len("socks5h://"):], {"rdns": True}
+    return raw, {}
+
+
 @asynccontextmanager
 async def _aiohttp_session() -> AsyncIterator[aiohttp.ClientSession]:
     timeout = aiohttp.ClientTimeout(total=INSTAGRAM_REQUEST_TIMEOUT)
     connector = None
     if PROXY_ENABLED:
-        connector = aiohttp_socks.ProxyConnector.from_url(PROXY_URL)
+        proxy_url, proxy_kw = _aiohttp_proxy_url(PROXY_URL)
+        connector = aiohttp_socks.ProxyConnector.from_url(proxy_url, **proxy_kw)
     session = aiohttp.ClientSession(
         timeout=timeout, connector=connector,
         headers={"User-Agent": _random_ua()})
@@ -60,10 +75,6 @@ async def _aiohttp_session() -> AsyncIterator[aiohttp.ClientSession]:
         yield session
     finally:
         await session.close()
-
-# --- SOCKS5 proxy (xray local) ---
-PROXY_URL = os.environ.get("PROXY_URL", "socks5h://127.0.0.1:10808")
-PROXY_ENABLED = os.environ.get("PROXY_ENABLED") == "1"
 
 RENDER_IP_BLOCK_MSG = (
     "❌ Ошибка: Сервера Instagram заблокировали IP-адрес хостинга Render. "
@@ -563,11 +574,11 @@ def _extract_shortcode(url: str) -> str | None:
 
 
 def _load_cookies_dict() -> dict[str, str]:
-    """Загружает cookies.txt в dict для HTTP-запросов."""
+    """Загружает cookies для HTTP-запросов: файл + ENV (ENV перекрывает)."""
     path = _cookies_file()
-    if path.is_file():
-        return _parse_netscape_cookie_dict(path)
-    return _load_cookies_from_env() or {}
+    file_cookies = _parse_netscape_cookie_dict(path) if path.is_file() else {}
+    env_cookies = _load_cookies_from_env() or {}
+    return {**file_cookies, **env_cookies}
 
 
 async def _download_via_private_api(url: str) -> tuple[list[Path], str] | None:

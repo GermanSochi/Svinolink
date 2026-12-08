@@ -35,6 +35,17 @@ def _build_caption() -> str:
     if datetime.date.today() <= _AD_UNTIL:
         caption += f"\n\n{_AD_TEXT}"
     return caption
+
+# ── Шуточные стикеры после IG-поста (только «активные недонатеры») ──
+# Пак: https://t.me/addstickers/BigMisterPipister
+# Порядок: 2-й последний ряд → 1-й последний ряд → последний предпоследнего ряда
+_JOKE_STICKER_SET = "BigMisterPipister"
+_JOKE_STICKER_INDICES = (56, 55, 54)
+_JOKE_TARGET_USERNAMES = frozenset({"dadstudio", "mokoblajek"})
+_JOKE_TARGET_FIRST_NAMES = frozenset({"брабус"})  # штрихкод-username ненадёжен
+_JOKE_EXCLUDE_USERNAMES = frozenset({"notintricate", "svinolink_bot", "gersochi"})
+_joke_sticker_file_ids: list[str] | None = None
+
 from chat_user_log import user_messages_markdown
 from telegram_format import reply_formatted, reply_photo_then_text
 from chat_queries import is_chat_examples_request
@@ -57,9 +68,62 @@ from trigger_queries import is_trigger_list_question
 from yandex_router import route_intent
 from games import execute_game_action
 from games.responses import render_game_response
+from admin_auth import is_admin_user
 
 logger = logging.getLogger(__name__)
 router = Router(name="chat_handlers")
+
+
+def _is_joke_sticker_target(message: Message) -> bool:
+    """Кого трогаем стикерами: Брабус / Дима / Макс. Гия, админ, бот — никогда."""
+    user = message.from_user
+    if user is None or user.is_bot:
+        return False
+    username = (user.username or "").strip().lstrip("@").lower()
+    if username in _JOKE_EXCLUDE_USERNAMES:
+        return False
+    if is_admin_user(user.id, user.username):
+        return False
+    if username in _JOKE_TARGET_USERNAMES:
+        return True
+    first = (user.first_name or "").strip().lower()
+    return first in _JOKE_TARGET_FIRST_NAMES
+
+
+async def _resolve_joke_sticker_ids(bot: Bot) -> list[str]:
+    """file_id из пака по индексам; кэш на процесс (после рестарта — снова getStickerSet)."""
+    global _joke_sticker_file_ids
+    if _joke_sticker_file_ids is not None:
+        return _joke_sticker_file_ids
+    sticker_set = await bot.get_sticker_set(_JOKE_STICKER_SET)
+    stickers = sticker_set.stickers
+    ids: list[str] = []
+    for idx in _JOKE_STICKER_INDICES:
+        if idx >= len(stickers):
+            raise RuntimeError(
+                f"sticker index {idx} out of range (pack has {len(stickers)})"
+            )
+        ids.append(stickers[idx].file_id)
+    _joke_sticker_file_ids = ids
+    return ids
+
+
+async def _maybe_send_joke_stickers(message: Message, bot: Bot) -> None:
+    """После успешного IG-поста — 3 стикера. Любая ошибка нефатальна."""
+    global _joke_sticker_file_ids
+    if not _is_joke_sticker_target(message):
+        return
+    try:
+        file_ids = await _resolve_joke_sticker_ids(bot)
+        for file_id in file_ids:
+            await message.answer_sticker(
+                sticker=file_id,
+                reply_to_message_id=message.message_id,
+            )
+            await asyncio.sleep(0.25)
+    except Exception as e:
+        _joke_sticker_file_ids = None  # сброс кэша на случай протухших file_id
+        logger.warning("joke stickers failed (non-fatal): %s", e)
 
 _SECRET_REDACTIONS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bsk-[A-Za-z0-9]{16,}\b"), "sk-***"),
@@ -133,9 +197,6 @@ class InstagramAnyFilter(BaseFilter):
 
 
 IG_LINK_FILTER = InstagramAnyFilter()
-
-
-from admin_auth import is_admin_user  # noqa: F401 — re-export для старых импортов
 
 
 _ig_caption_cache: dict[str, str] = {}
@@ -300,6 +361,10 @@ async def _ig_process(message: Message, bot: Bot, clean_url: str) -> None:
                     return
             if not sent_ok:
                 return
+
+            # ── Шуточные стикеры (только таргет; всегда нефатально) ──
+            if sent_ok:
+                await _maybe_send_joke_stickers(message, bot)
 
             # ── Кнопка «Описание» — отдельным сообщением (всегда нефатально) ──
             if caption.strip():
