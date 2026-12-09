@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock, call, patch
 
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
-from aiogram.methods import DeleteMessage, EditMessageMedia, EditMessageText, SendMediaGroup, SendMessage, SendVideo
+from aiogram.methods import DeleteMessage, EditMessageCaption, EditMessageMedia, EditMessageText, SendMediaGroup, SendMessage, SendVideo
 from aiogram.types import Chat, FSInputFile, Message, MessageEntity, Update, User, Video
 
 import chat_handlers
@@ -56,6 +56,8 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         fields = {}
         if isinstance(method, (EditMessageMedia, SendVideo)):
             fields['video'] = Video(file_id='cached', file_unique_id='u', width=480, height=800, duration=12)
+            content = method.media if isinstance(method, EditMessageMedia) else method
+            fields.update(caption=content.caption, caption_entities=content.caption_entities)
         return Message(chat=self.chat, date=datetime.now(timezone.utc), message_id=71, **fields).as_(self.bot)
 
     async def post(self, text=REEL, *, mid=21, **kwargs):
@@ -115,6 +117,80 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frames[0], frames[len(native._PIG_FRAMES)])
         self.assertEqual(sum(isinstance(m, SendMessage) for m in self.methods), 1)
         self.assertEqual(self.stats.video_deliveries['url']['count'], 1)
+
+    async def test_last_frame_landing_after_video_is_replaced_with_formatted_caption(self):
+        frame_started = asyncio.Event()
+        video_applied = asyncio.Event()
+        applied = []
+
+        async def telegram(method, **kwargs):
+            if isinstance(method, EditMessageText):
+                frame_started.set()
+                await video_applied.wait()
+                applied.append(method.text)
+            elif isinstance(method, EditMessageMedia):
+                await frame_started.wait()
+                applied.append(method.media.caption)
+                video_applied.set()
+            elif isinstance(method, EditMessageCaption):
+                applied.append(method.caption)
+            return self.telegram(method)
+
+        self.send.side_effect = telegram
+        with patch.object(native, '_FIRST_FRAME_DELAY', 0.001), patch.object(chat_handlers, '_AD_UNTIL', date.max):
+            await asyncio.wait_for(self.post(), 2)
+        media = next(m for m in self.methods if isinstance(m, EditMessageMedia))
+        final = self.methods[-1]
+        self.assertIsInstance(final, EditMessageCaption)
+        self.assertEqual((final.chat_id, final.message_id), (media.chat_id, media.message_id))
+        self.assertEqual(applied, [media.media.caption, 'Загружаю видео…\n' + native._PIG_FRAMES[1], media.media.caption])
+        self.assertEqual(final.caption_entities, media.media.caption_entities)
+        self.assertEqual(sum(isinstance(m, EditMessageMedia) for m in self.methods), 1)
+
+    async def test_retained_loader_on_cached_media_is_fixed_without_uploading_again(self):
+        def telegram(method):
+            response = self.telegram(method)
+            if isinstance(method, EditMessageMedia):
+                return response.model_copy(update={'caption': 'Загружаю видео…'})
+            if isinstance(method, EditMessageCaption):
+                raise TelegramBadRequest(method, 'Bad Request: message is not modified')
+            return response
+
+        self.send.side_effect = telegram
+        with patch.object(native, 'get_reel_file_id', AsyncMock(return_value='from-postgres')):
+            await self.post()
+        self.assertEqual([type(m) for m in self.methods], [SendMessage, EditMessageMedia, EditMessageCaption])
+        self.assertEqual(self.methods[-1].caption, self.methods[1].media.caption)
+        self.assertEqual(self.stats.video_deliveries['file_id']['count'], 1)
+        self.primary.assert_not_awaited()
+
+    async def test_missing_caption_formatting_retries_only_the_caption_after_upload(self):
+        self.primary.return_value = downloader.InstagramSource(video_url=MP4, size=native.URL_MAX_BYTES + 1)
+        caption_calls = 0
+
+        def telegram(method):
+            nonlocal caption_calls
+            response = self.telegram(method)
+            if isinstance(method, EditMessageMedia):
+                return response.model_copy(update={'caption_entities': None})
+            if isinstance(method, EditMessageCaption):
+                caption_calls += 1
+                if caption_calls == 1:
+                    raise TelegramNetworkError(method, 'timeout')
+            return response
+
+        self.send.side_effect = telegram
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / 'clip.mp4'
+            path.touch()
+            self.download.return_value = ([path], '')
+            with patch.object(asyncio, 'sleep', new_callable=AsyncMock):
+                await self.post()
+        self.assertEqual([type(m) for m in self.methods],
+                         [SendMessage, EditMessageMedia, EditMessageCaption, EditMessageCaption])
+        self.assertEqual(self.methods[-1], self.methods[-2])
+        self.assertEqual(self.methods[-1].caption_entities, self.methods[1].media.caption_entities)
+        self.store.cache_video.assert_called_once()
 
     async def test_frame_cadence_includes_telegram_round_trip(self):
         now = 0.0
@@ -303,7 +379,7 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([type(m) for m in self.methods], [SendMessage, EditMessageMedia])
 
     async def test_network_timeout_retries_the_same_edit(self):
-        uploaded = self.telegram(EditMessageMedia.model_construct())
+        uploaded = self.telegram(SendVideo(chat_id=-10, video='cached', **chat_handlers._instagram_footer().as_caption_kwargs()))
         self.send.side_effect = [self.telegram(None), TelegramNetworkError(EditMessageMedia.model_construct(), 'timeout'), uploaded]
         with patch.object(asyncio, 'sleep', new_callable=AsyncMock):
             await self.post()
@@ -313,10 +389,10 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_applied_edit_after_lost_response_keeps_video(self):
         edit = EditMessageMedia.model_construct()
         self.send.side_effect = [self.telegram(None), TelegramNetworkError(edit, 'timeout'),
-                                 TelegramBadRequest(edit, 'message is not modified')]
+                                 TelegramBadRequest(edit, 'message is not modified'), self.telegram(None)]
         with patch.object(asyncio, 'sleep', new_callable=AsyncMock):
             await self.post()
-        self.assertEqual([type(m) for m in self.methods], [SendMessage, EditMessageMedia, EditMessageMedia])
+        self.assertEqual([type(m) for m in self.methods], [SendMessage, EditMessageMedia, EditMessageMedia, EditMessageCaption])
         self.assertEqual(self.stats.video_deliveries['url']['count'], 1)
 
     async def test_oversize_skips_retries_and_download(self):
@@ -387,8 +463,9 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.send.assert_awaited_once()
 
     async def test_rate_limit_retries_same_call(self):
+        uploaded = self.telegram(SendVideo(chat_id=-10, video='cached', **chat_handlers._instagram_footer().as_caption_kwargs()))
         self.send.side_effect = [TelegramRetryAfter(SendMessage(chat_id=-10, text='test'), 'retry', 1),
-                                 self.telegram(None), self.telegram(EditMessageMedia.model_construct())]
+                                 self.telegram(None), uploaded]
         with patch.object(asyncio, 'sleep', new_callable=AsyncMock) as sleep:
             await self.post()
         sleep.assert_awaited_once_with(2)

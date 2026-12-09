@@ -14,7 +14,7 @@ from aiogram.exceptions import (
     TelegramAPIError, TelegramBadRequest, TelegramEntityTooLarge, TelegramNetworkError,
     TelegramRetryAfter, TelegramServerError,
 )
-from aiogram.methods import EditMessageMedia, EditMessageText
+from aiogram.methods import EditMessageCaption, EditMessageMedia, EditMessageText
 from aiogram.types import FSInputFile, InputMediaVideo, LinkPreviewOptions, Message
 from aiogram.utils.formatting import Code, Text
 
@@ -50,14 +50,15 @@ def _loading_text(primary_url: str, step: int) -> Text:
     return Text(label, '\n', Code(_PIG_FRAMES[step]))
 
 
-async def _animate(bot: Bot, status: Message, primary_url: str, done: asyncio.Event) -> None:
+async def _animate(bot: Bot, status: Message, primary_url: str, done: asyncio.Event) -> bool:
     chat = (bot.id, status.chat.id)
     step = 0
     delay = _FIRST_FRAME_DELAY
+    may_have_edited = False
     while not done.is_set():
         try:
             await asyncio.wait_for(done.wait(), timeout=delay)
-            return
+            break
         except TimeoutError:
             pass
         now = time.monotonic()
@@ -72,14 +73,19 @@ async def _animate(bot: Bot, status: Message, primary_url: str, done: asyncio.Ev
         step = (step + 1) % len(_PIG_FRAMES)
         try:
             await bot(status.edit_text(**_loading_text(primary_url, step).as_kwargs()), request_timeout=2)
+            may_have_edited = True
         except TelegramRetryAfter as exc:
             if chat in _next_frame_at:
                 _next_frame_at[chat] = max(_next_frame_at[chat], time.monotonic() + exc.retry_after + 1)
-            return
-        except (TelegramAPIError, OSError, TimeoutError):
-            return
+            break
+        except (TelegramNetworkError, TelegramServerError, OSError, TimeoutError):
+            may_have_edited = True
+            break
+        except TelegramAPIError:
+            break
         # Count Telegram's round trip towards this frame's display time.
         delay = max(0.0, now + _FRAME_INTERVAL - time.monotonic())
+    return may_have_edited
 
 
 @asynccontextmanager
@@ -88,9 +94,8 @@ async def _loading_animation(bot: Bot, status: Message, primary_url: str):
     task = asyncio.create_task(_animate(bot, status, primary_url, done))
 
     async def stop():
-        # Drain an in-flight text edit before replacing the loader with a photo preview or error.
         done.set()
-        await task
+        return await task
 
     try:
         yield stop
@@ -103,7 +108,7 @@ def _elapsed(start: float) -> int:
 
 
 async def _call(bot, method):
-    edit = isinstance(method, (EditMessageMedia, EditMessageText))
+    edit = isinstance(method, (EditMessageMedia, EditMessageText, EditMessageCaption))
     uncertain = False
     for attempt in range(len(_RETRY_DELAYS) + 1):
         try:
@@ -120,10 +125,24 @@ async def _call(bot, method):
             uncertain = True
             await asyncio.sleep(_RETRY_DELAYS[attempt])
         except TelegramBadRequest as exc:
-            if uncertain and 'message is not modified' in exc.message.lower():
-                # The earlier edit reached Telegram, but its Message/file_id was lost in transit.
+            if (uncertain or isinstance(method, EditMessageCaption)) and 'message is not modified' in exc.message.lower():
+                # The requested content is already in place.
                 return True
             raise
+
+
+async def _finish_caption(bot, status, sent, caption, animated):
+    # A frame can land after editMessageMedia's response, even if that response has the right caption.
+    if not animated and sent is not True and sent.caption == caption['caption']:
+        if all(entity in (sent.caption_entities or ()) for entity in caption['caption_entities']):
+            return
+    try:
+        async with asyncio.timeout(150):
+            await _call(bot, status.edit_caption(**caption))
+    except (TelegramAPIError, OSError, TimeoutError) as exc:
+        # The video is already in the chat. Retrying the upload would duplicate it.
+        logger.warning('Native Reel caption update failed: %s', type(exc).__name__)
+        bot_stats.record_error(f'Reel caption: {type(exc).__name__}')
 
 
 async def _cached(bot, message, code, caption, *, edit=False):
@@ -271,41 +290,40 @@ async def deliver_video(message: Message, bot: Bot, original_url: str, primary_u
 
 
 async def finish_video(status: Message, bot: Bot, original_url: str, primary_url: str, footer: Text, start: float,
-                       *, original: Message | None = None) -> Message | None:
+                       *, original: Message | None = None) -> Message | bool | None:
     code = primary_url.rsplit('/', 1)[1]
     caption = footer.as_caption_kwargs()
     # Concurrent requests for one clip each get an immediate reply. Only the first uploads it.
     lock = _reel_locks.setdefault((bot.id, code), asyncio.Lock())
     try:
-        async with _loading_animation(bot, status, primary_url) as stop_animation, asyncio.timeout(150), lock:
+        async with _loading_animation(bot, status, primary_url) as stop_animation, asyncio.timeout(150) as delivery, lock:
             if original and '/p/' in primary_url:
                 if await _deliver_album(original, status, original_url, code, footer, stop_animation, start):
                     return
             before = time.monotonic()
             cached = await _cached(bot, status, code, caption, edit=True)
             if cached:
-                bot_stats.record_video_delivery('file_id', _elapsed(start), _elapsed(before))
-                return cached
-            result = await _deliver_new(bot, status, original_url, primary_url, caption)
-            if result is None:
-                await stop_animation()
-                options = LinkPreviewOptions(url=primary_url, prefer_large_media=True, show_above_text=True, is_disabled=False)
-                await _call(bot, status.edit_text(**footer.as_kwargs(), link_preview_options=options))
-                bot_stats.record_instagram_preview(_elapsed(start))
-                return
-            sent, route, telegram_ms = result
-            if sent is True:
-                bot_stats.record_video_delivery(route, _elapsed(start), telegram_ms)
-                return
-            if not sent.video:
+                sent, route, telegram_ms = cached, 'file_id', _elapsed(before)
+            else:
+                result = await _deliver_new(bot, status, original_url, primary_url, caption)
+                if result is None:
+                    await stop_animation()
+                    options = LinkPreviewOptions(url=primary_url, prefer_large_media=True, show_above_text=True, is_disabled=False)
+                    await _call(bot, status.edit_text(**footer.as_kwargs(), link_preview_options=options))
+                    bot_stats.record_instagram_preview(_elapsed(start))
+                    return
+                sent, route, telegram_ms = result
+            if sent is not True and not sent.video:
                 raise ValueError('Telegram returned no video')
+            # From here on a delivery timeout must never replace a confirmed video with an error.
+            delivery.reschedule(None)
             elapsed = _elapsed(start)
             bot_stats.record_video_delivery(route, elapsed, telegram_ms)
-            await stop_animation()
-            await asyncio.to_thread(store.cache_video, bot.id, code, sent.video.file_id, '')
-            await save_reel_file_id(bot.id, code, sent.video.file_id)
+            animated = await stop_animation()
+            if not cached and sent is not True:
+                await asyncio.to_thread(store.cache_video, bot.id, code, sent.video.file_id, '')
+                await save_reel_file_id(bot.id, code, sent.video.file_id)
             logger.info('Native Reel delivered via %s in %d ms', route, elapsed)
-            return sent
     except AlbumSendError as exc:
         error = str(exc)
     except AlbumUnavailable:
@@ -316,5 +334,8 @@ async def finish_video(status: Message, bot: Bot, original_url: str, primary_url
         error = 'Не удалось загрузить видео. Попробуйте ещё раз позже.'
         logger.info('Native Reel failed for %s: %s', code, type(exc).__name__)
         bot_stats.record_error(f'Reel failure: {type(exc).__name__}')
+    else:
+        await _finish_caption(bot, status, sent, caption, animated)
+        return sent
     bot_stats.record_error(error)
     await _call(bot, status.edit_text(error))
