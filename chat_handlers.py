@@ -6,6 +6,7 @@ import logging
 import re
 import io
 import time
+from urllib.parse import urlsplit
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
@@ -48,6 +49,7 @@ from personality_commands import try_personality_or_roster
 from web_search_handlers import try_web_search_reply
 from message_urls import url_from_message
 from instagram_urls import instagram_preview_url
+from instagram_preview import backup_url, primary_available, public_reels
 from trigger_queries import is_trigger_list_question
 from yandex_router import route_intent
 from games import execute_game_action
@@ -216,20 +218,32 @@ async def handle_instagram_link(message: Message, bot: Bot) -> None:
     if guard_key in _ig_handled:
         return
     _ig_handled[guard_key] = now
-    preview_url = instagram_preview_url(clean_url) or clean_url
-    options = LinkPreviewOptions(url=preview_url, prefer_large_media=True, show_above_text=True, is_disabled=False)
+    primary = instagram_preview_url(clean_url) or clean_url
+    backup = backup_url(clean_url)
+    candidates = [primary]
+    if backup:
+        candidates = [primary, backup] if await primary_available(primary) else [backup]
     try:
-        await _reply_with_preview(message, options)
-    except TelegramBadRequest as exc:
-        if not any(term in exc.message.lower() for term in ("url", "preview", "webpage", "web page")):
-            raise
-        await _reply_with_preview(message, LinkPreviewOptions(is_disabled=True))
-        bot_stats.record_error("Instagram link preview rejected")
+        for url in candidates:
+            if url == backup and not await public_reels.get(url.rsplit("/", 1)[1]):
+                continue
+            options = LinkPreviewOptions(url=url, prefer_large_media=True, show_above_text=True, is_disabled=False)
+            try:
+                await _reply_with_preview(message, options)
+            except TelegramBadRequest as exc:
+                if not any(term in exc.message.lower() for term in ("url", "preview", "webpage", "web page")):
+                    raise
+                continue
+            elapsed = round((time.monotonic() - now) * 1000)
+            bot_stats.record_instagram_preview(elapsed)
+            logger.info("Instagram preview sent via %s in %d ms", "render" if url == backup else urlsplit(url).hostname, elapsed)
+            break
+        else:
+            await _reply_with_preview(message, LinkPreviewOptions(is_disabled=True))
+            bot_stats.record_error("Instagram preview unavailable")
     except TelegramAPIError as exc:
         bot_stats.record_error(f"Instagram link reply failed: {type(exc).__name__}")
         raise
-    else:
-        bot_stats.record_instagram_preview(round((time.monotonic() - now) * 1000))
     await _maybe_send_joke_stickers(message, bot)
 
 

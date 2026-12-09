@@ -17,6 +17,7 @@ from chat_memory import check_connection, fetch_audit_rows, init_chat_memory, is
 from chat_style import daily_style_loop
 from config import settings
 from instagram_download import init_instagram_downloader, cookie_health_loop
+from instagram_preview import REEL_ROUTE, serve_public_reel
 from game_init import init_game_db
 from webapp_server import STATIC, register_miniapp_routes
 
@@ -39,7 +40,7 @@ async def apply_webhook(bot: Bot) -> str:
         raise RuntimeError("WEBHOOK_BASE_URL не задан — нельзя установить webhook")
     await bot.set_webhook(
         url=url,
-        drop_pending_updates=True,
+        drop_pending_updates=False,
         allowed_updates=["message", "edited_message", "channel_post", "callback_query", "my_chat_member"],
     )
     info = await bot.get_webhook_info()
@@ -123,6 +124,7 @@ def build_app(bot: Bot, dp: Dispatcher, *, webhook: bool) -> web.Application:
 
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
+    app.router.add_get(REEL_ROUTE, serve_public_reel)
     app.router.add_get("/health/db", health_db)
     app.router.add_get("/health/db/audit", health_db_audit)
     register_miniapp_routes(app)
@@ -155,8 +157,7 @@ def build_app(bot: Bot, dp: Dispatcher, *, webhook: bool) -> web.Application:
                     task.cancel()
                     with suppress(asyncio.CancelledError):
                         await task
-            with suppress(Exception):
-                await bot.delete_webhook(drop_pending_updates=False)
+            # The replacement Render instance uses this same webhook during a rolling deploy.
 
         app.on_startup.append(on_startup)
         app.on_shutdown.append(on_shutdown)

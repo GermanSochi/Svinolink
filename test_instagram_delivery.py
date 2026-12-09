@@ -26,6 +26,11 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.bot.session.close)
         self.send = self.enterContext(patch.object(type(self.bot), "__call__", new_callable=AsyncMock))
         self.enterContext(patch.object(settings, "instagram_paused", False))
+        self.enterContext(patch.object(settings, "public_base_url", "https://bot.example"))
+        self.primary = self.enterContext(patch.object(chat_handlers, "primary_available", new_callable=AsyncMock))
+        self.primary.return_value = True
+        self.reserve = self.enterContext(patch.object(chat_handlers.public_reels, "get", new_callable=AsyncMock))
+        self.reserve.return_value = "https://scontent.cdninstagram.com/video.mp4"
         self.enterContext(patch.object(chat_handlers, "store"))
         self.enterContext(patch.object(chat_handlers, "_ig_handled", {}))
         self.stats = self.enterContext(patch("bot_stats.bot_stats", new=BotStats()))
@@ -134,6 +139,27 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         await chat_handlers.handle_ig_text_callback(callback)
         callback.answer.assert_awaited_once()
         callback.message.answer.assert_not_awaited()
+
+    async def test_primary_outage_and_recovery(self):
+        self.primary.side_effect = [False, True]
+        await self.post(REEL)
+        await self.post(REEL, mid=22)
+        urls = [call.args[0].link_preview_options.url for call in self.send.await_args_list]
+        self.assertEqual(urls, ["https://bot.example/ig/reel/DgqDew5NQvK", instagram_preview_url(REEL)])
+        self.reserve.assert_awaited_once_with("DgqDew5NQvK")
+
+    async def test_telegram_rejects_primary_then_accepts_backup(self):
+        self.send.side_effect = [TelegramBadRequest(SendMessage(chat_id=-10, text="test"), "WEBPAGE_CURL_FAILED"), True]
+        await self.post(REEL)
+        self.assertEqual(self.send.await_count, 2)
+        self.assertEqual(self.send.await_args.args[0].link_preview_options.url, "https://bot.example/ig/reel/DgqDew5NQvK")
+
+    async def test_both_sources_unavailable(self):
+        self.primary.return_value = False
+        self.reserve.return_value = None
+        await self.post(REEL)
+        self.send.assert_awaited_once()
+        self.assertTrue(self.send.await_args.args[0].link_preview_options.is_disabled)
 
     def test_preview_uses_only_public_post_permalink(self):
         self.assertEqual(instagram_preview_url(POST), "https://kkinstagram.com/p/Test_Code")
