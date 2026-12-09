@@ -65,7 +65,7 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_placeholder_is_acknowledged_before_lookup_then_edited_in_place(self):
         async def lookup(url):
             self.assertEqual(len(self.methods), 1)
-            self.assertEqual(self.methods[0].text, 'Загружаю видео…\n[^(oo)^      @]')
+            self.assertEqual(self.methods[0].text, 'Загружаю видео…\n[ ( •(oo)•)     🍄 ]')
             entity, = self.methods[0].entities
             self.assertEqual((entity.type, entity.extract_from(self.methods[0].text)), ('code', native._PIG_FRAMES[0]))
             self.assertIsNotNone(self.stats.last_ig_ack_ms)
@@ -110,6 +110,31 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frames[0], frames[-1])
         self.assertEqual(sum(isinstance(m, SendMessage) for m in self.methods), 1)
         self.assertEqual(self.stats.video_deliveries['url']['count'], 1)
+
+    async def test_frame_cadence_includes_telegram_round_trip(self):
+        now = 0.0
+        starts = []
+        done = asyncio.Event()
+
+        async def tick(waiter, *, timeout):
+            nonlocal now
+            waiter.close()
+            now += timeout
+            raise TimeoutError
+
+        async def telegram(method, **kwargs):
+            nonlocal now
+            starts.append(now)
+            now += 0.25
+            if len(starts) == 4:
+                done.set()
+            return self.telegram(method)
+
+        self.send.side_effect = telegram
+        with (patch.object(native, 'time', SimpleNamespace(monotonic=lambda: now)),
+              patch.object(native.asyncio, 'wait_for', tick)):
+            await native._animate(self.bot, self.telegram(None), REEL, done)
+        self.assertEqual(starts, [0.5, 1.5, 2.5, 3.5])
 
     async def test_animation_flood_wait_does_not_hold_up_video(self):
         limited = asyncio.Event()

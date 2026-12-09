@@ -25,15 +25,14 @@ from instagram_preview import primary_media, public_reels
 logger = logging.getLogger(__name__)
 URL_MAX_BYTES = 20 * 1024 * 1024
 _reel_locks: WeakValueDictionary = WeakValueDictionary()
-_FIRST_FRAME_DELAY = 2.0
-_FRAME_INTERVAL = 4.0
+_FIRST_FRAME_DELAY = 0.5
+_FRAME_INTERVAL = 1.0
 _PIG_FRAMES = (
-    '[^(oo)^      @]',
-    '[  ^(oo)^    @]',
-    '[    ^(oo)^  @]',
-    '[      ^(oo)^*]',
-    '[    ^(oo)^   ]',
-    '[  ^(oo)^     ]',
+    '[ ( •(oo)•)     🍄 ]',
+    '[   ·  ( •(oo)•)🍄 ]',
+    '[     ( -(oo)-) ·· ]',
+    '[     ( ˆ(00)ˆ) ♡  ]',
+    '[   ( ˆ(00)ˆ) ♡    ]',
 )
 # Concurrent clips share a frame budget. Keep retry deadlines across successive requests too.
 _next_frame_at: OrderedDict[tuple[int, int], float] = OrderedDict()
@@ -72,7 +71,8 @@ async def _animate(bot: Bot, status: Message, primary_url: str, done: asyncio.Ev
             return
         except (TelegramAPIError, OSError, TimeoutError):
             return
-        delay = _FRAME_INTERVAL
+        # Count Telegram's round trip towards this frame's display time.
+        delay = max(0.0, now + _FRAME_INTERVAL - time.monotonic())
 
 
 @asynccontextmanager
