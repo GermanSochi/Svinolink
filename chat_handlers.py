@@ -11,30 +11,18 @@ from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import BaseFilter, StateFilter
 from aiogram.types import CallbackQuery, LinkPreviewOptions, Message
+from aiogram.utils.formatting import Bold, Italic, Text, TextLink, as_list
 
 import ai_quota
 from config import settings
 from deps import gpt, store
 from chat_examples import chat_examples_markdown
 
-# ── Рандомные подписи к видео/фото ──
-# Два слова по отдельности, чаще без слова — это юмор бота
-_IG_PHRASES = (None, None, None, None, "Донаты", "Приветствуются")
-
+_DONATION_URL = "https://clck.ru/3UaRGo"
 # ── Реклама в подписи: ровно 1 месяц (с 12.11.2026 по 12.12.2026 включительно) ──
 _AD_TEXT = "Дима Очень Красивый"
 _AD_UNTIL = datetime.date(2026, 12, 12)
 
-
-def _build_caption() -> str:
-    """Подпись: [фраза] + ссылка на донаты + (до даты окончания) реклама в конце."""
-    import random as _rnd
-
-    phrase = _rnd.choice(_IG_PHRASES)
-    caption = f"{phrase}\nhttps://clck.ru/3UaRGo" if phrase else "https://clck.ru/3UaRGo"
-    if datetime.date.today() <= _AD_UNTIL:
-        caption += f"\n\n{_AD_TEXT}"
-    return caption
 
 # ── Шуточные стикеры после IG-поста (только «активные недонатеры») ──
 # Пак: https://t.me/addstickers/BigMisterPipister
@@ -229,14 +217,13 @@ async def handle_instagram_link(message: Message, bot: Bot) -> None:
         return
     _ig_handled[guard_key] = now
     preview_url = instagram_preview_url(clean_url) or clean_url
-    caption = _build_caption()
-    options = LinkPreviewOptions(url=preview_url, prefer_large_media=True, is_disabled=False)
+    options = LinkPreviewOptions(url=preview_url, prefer_large_media=True, show_above_text=True, is_disabled=False)
     try:
-        await _reply_with_preview(message, f"{preview_url}\n\n{caption}", options)
+        await _reply_with_preview(message, preview_url, options)
     except TelegramBadRequest as exc:
         if not any(term in exc.message.lower() for term in ("url", "preview", "webpage", "web page")):
             raise
-        await _reply_with_preview(message, f"{clean_url}\n\n{caption}", LinkPreviewOptions(is_disabled=True))
+        await _reply_with_preview(message, clean_url, LinkPreviewOptions(is_disabled=True))
         bot_stats.record_error("Instagram link preview rejected")
     except TelegramAPIError as exc:
         bot_stats.record_error(f"Instagram link reply failed: {type(exc).__name__}")
@@ -246,10 +233,14 @@ async def handle_instagram_link(message: Message, bot: Bot) -> None:
     await _maybe_send_joke_stickers(message, bot)
 
 
-async def _reply_with_preview(message: Message, text: str, options: LinkPreviewOptions) -> None:
+async def _reply_with_preview(message: Message, url: str, options: LinkPreviewOptions) -> None:
+    lines: list[Text] = [TextLink("Открыть публикацию", url=url), TextLink("Донат свину", url=_DONATION_URL)]
+    if datetime.date.today() <= _AD_UNTIL:
+        lines.append(Bold(Italic(_AD_TEXT)))
+    content = as_list(*lines).as_kwargs()
     for attempt in range(3):
         try:
-            await message.reply(text, link_preview_options=options)
+            await message.reply(**content, link_preview_options=options)
             return
         except TelegramRetryAfter as exc:
             if attempt == 2:

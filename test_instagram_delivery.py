@@ -1,7 +1,7 @@
 import asyncio
 import unittest
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -42,21 +42,35 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         await self.dp.feed_update(self.bot, Update(update_id=mid, message=message))
 
     async def test_screenshot_reel_sends_one_link_without_attachment_or_description(self):
-        await self.post(REEL + "/?dmpr=cGd1Mnl0cDhyZnR6")
+        with patch.object(chat_handlers, "_AD_UNTIL", date.max):
+            await self.post(REEL + "/?dmpr=cGd1Mnl0cDhyZnR6")
         self.send.assert_awaited_once()
         method = self.send.await_args.args[0]
         self.assertIsInstance(method, SendMessage)
         preview = "https://kkinstagram.com/reel/DgqDew5NQvK"
-        self.assertIn(preview, method.text)
+        self.assertEqual(method.text, "Открыть публикацию\nДонат свину\nДима Очень Красивый")
+        self.assertEqual(
+            {(e.type, e.extract_from(method.text), e.url) for e in method.entities},
+            {("text_link", "Открыть публикацию", preview), ("text_link", "Донат свину", "https://clck.ru/3UaRGo"),
+             ("bold", "Дима Очень Красивый", None), ("italic", "Дима Очень Красивый", None)},
+        )
         self.assertEqual(method.reply_parameters.message_id, 21)
         self.assertIsNone(method.reply_markup)
         self.assertEqual(method.link_preview_options.url, preview)
         self.assertTrue(method.link_preview_options.prefer_large_media)
+        self.assertTrue(method.link_preview_options.show_above_text)
         self.assertNotIn("Описание", method.text)
         self.assertNotIn("dmpr", method.text)
         self.assertIsNotNone(self.stats.last_ig_preview_ms)
         self.resolve.assert_not_called()
         self.download.assert_not_called()
+
+    async def test_donation_link_after_ad_expiry(self):
+        with patch.object(chat_handlers, "_AD_UNTIL", date.min):
+            await self.post(POST)
+        method = self.send.await_args.args[0]
+        self.assertEqual(method.text, "Открыть публикацию\nДонат свину")
+        self.assertEqual([e.url for e in method.entities], ["https://kkinstagram.com/p/Test_Code", "https://clck.ru/3UaRGo"])
 
     async def test_redelivered_update_is_ignored_but_a_new_message_gets_a_reply(self):
         await asyncio.gather(self.post(REEL), self.post(REEL))
@@ -93,7 +107,7 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.send.side_effect = [TelegramBadRequest(SendMessage(chat_id=-10, text="test"), "WEBPAGE_CURL_FAILED"), True]
         await self.post(POST)
         method = self.send.await_args.args[0]
-        self.assertIn(POST, method.text)
+        self.assertIn(POST, [e.url for e in method.entities])
         self.assertTrue(method.link_preview_options.is_disabled)
         self.assertEqual(self.send.await_count, 2)
         self.assertIsNone(self.stats.last_ig_preview_ms)
