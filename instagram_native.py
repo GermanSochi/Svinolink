@@ -5,7 +5,7 @@ import asyncio
 import logging
 import time
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from weakref import WeakValueDictionary
 
 import aiohttp
@@ -21,6 +21,7 @@ from aiogram.utils.formatting import Code, Text
 from bot_stats import bot_stats
 from chat_memory import forget_reel_file_id, get_reel_file_id, save_reel_file_id
 from deps import store
+from instagram_album import AlbumSendError, AlbumUnavailable, album_files, find_album, send_album
 from instagram_download import (
     PROXY_ENABLED, TELEGRAM_MAX_BYTES, MediaTooLargeError, _download_semaphore, _download_source,
     _download_ytdlp_video, remove_files,
@@ -159,7 +160,7 @@ async def _edit_video(bot, status, media, caption, route):
 async def _attach(bot, status, source, caption, original_url):
     if source.size and source.size > TELEGRAM_MAX_BYTES:
         raise MediaTooLargeError()
-    if source.size is None or source.size <= URL_MAX_BYTES:
+    if not source.audio_url and (source.size is None or source.size <= URL_MAX_BYTES):
         try:
             return await _edit_video(bot, status, source.video_url, caption, 'url')
         except TelegramEntityTooLarge:
@@ -224,11 +225,41 @@ async def _deliver_new(bot, status, original_url, primary_url, caption):
             await asyncio.sleep(_RETRY_DELAYS[attempt])
 
 
+async def _deliver_album(original, status, original_url, code, footer, stop_animation, start):
+    async with AsyncExitStack() as files:
+        for attempt in range(len(_RETRY_DELAYS) + 1):
+            try:
+                album = await find_album(original_url, code)
+                if album is None:
+                    return False
+                paths = await files.enter_async_context(album_files(album, original_url))
+                break
+            except MediaTooLargeError:
+                raise
+            except (OSError, aiohttp.ClientError, ValueError, RuntimeError) as exc:
+                if attempt == len(_RETRY_DELAYS):
+                    raise AlbumUnavailable('incomplete album') from exc
+                bot_stats.record_error(f'Album retry {attempt + 1}: {type(exc).__name__}')
+                await asyncio.sleep(_RETRY_DELAYS[attempt])
+        await send_album(original, album, paths, footer, _call)
+    await stop_animation()
+    bot_stats.record_album_delivery(len(album.slides), _elapsed(start))
+    try:
+        await _call(original.bot, status.delete())
+    except TelegramAPIError:
+        # If Telegram keeps the placeholder, stop displaying the loading text.
+        try:
+            await _call(original.bot, status.edit_text('Альбом отправлен.'))
+        except TelegramAPIError:
+            pass
+    return True
+
+
 async def deliver_video(message: Message, bot: Bot, original_url: str, primary_url: str, footer: Text) -> None:
     start = time.monotonic()
     code = primary_url.rsplit('/', 1)[1]
     caption = footer.as_caption_kwargs()
-    if await _cached(bot, message, code, caption):
+    if '/p/' not in primary_url and await _cached(bot, message, code, caption):
         elapsed = _elapsed(start)
         bot_stats.record_video_ack(elapsed)
         bot_stats.record_video_delivery('file_id', elapsed, elapsed)
@@ -236,16 +267,20 @@ async def deliver_video(message: Message, bot: Bot, original_url: str, primary_u
 
     status = await _call(bot, message.reply(**_loading_text(primary_url, 0).as_kwargs()))
     bot_stats.record_video_ack(_elapsed(start))
-    await finish_video(status, bot, original_url, primary_url, footer, start)
+    await finish_video(status, bot, original_url, primary_url, footer, start, original=message)
 
 
-async def finish_video(status: Message, bot: Bot, original_url: str, primary_url: str, footer: Text, start: float) -> Message | None:
+async def finish_video(status: Message, bot: Bot, original_url: str, primary_url: str, footer: Text, start: float,
+                       *, original: Message | None = None) -> Message | None:
     code = primary_url.rsplit('/', 1)[1]
     caption = footer.as_caption_kwargs()
     # Concurrent requests for one clip each get an immediate reply. Only the first uploads it.
     lock = _reel_locks.setdefault((bot.id, code), asyncio.Lock())
     try:
         async with _loading_animation(bot, status, primary_url) as stop_animation, asyncio.timeout(150), lock:
+            if original and '/p/' in primary_url:
+                if await _deliver_album(original, status, original_url, code, footer, stop_animation, start):
+                    return
             before = time.monotonic()
             cached = await _cached(bot, status, code, caption, edit=True)
             if cached:
@@ -271,6 +306,10 @@ async def finish_video(status: Message, bot: Bot, original_url: str, primary_url
             await save_reel_file_id(bot.id, code, sent.video.file_id)
             logger.info('Native Reel delivered via %s in %d ms', route, elapsed)
             return sent
+    except AlbumSendError as exc:
+        error = str(exc)
+    except AlbumUnavailable:
+        error = 'Не удалось получить все слайды публикации после нескольких попыток.'
     except MediaTooLargeError:
         error = 'Видео больше 50 МБ. Откройте его по исходной ссылке.'
     except (TimeoutError, OSError, ValueError, RuntimeError, aiohttp.ClientError, TelegramAPIError) as exc:

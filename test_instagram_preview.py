@@ -1,6 +1,5 @@
 import asyncio
 import unittest
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
 
 from aiohttp import web
@@ -17,7 +16,7 @@ class PublicReelTests(unittest.IsolatedAsyncioTestCase):
         self.lookup = self.enterContext(patch.object(preview, '_ytdlp_source', new_callable=AsyncMock))
         self.enterContext(patch.object(preview, 'PROXY_ENABLED', False))
         self.media = 'https://scontent.cdninstagram.com/example.mp4'
-        self.lookup.return_value = SimpleNamespace(video_url=self.media)
+        self.lookup.return_value = preview.InstagramSource(video_url=self.media)
         app = web.Application()
         app.router.add_get(preview.REEL_ROUTE, preview.serve_public_reel)
         self.client = TestClient(TestServer(app))
@@ -53,7 +52,7 @@ class PublicReelTests(unittest.IsolatedAsyncioTestCase):
         self.lookup.assert_not_called()
         for key, url in [('a', 'https://cdninstagram.com.example.org/a.mp4'),
                          ('b', self.media + '?oe=123')]:
-            self.lookup.return_value = SimpleNamespace(video_url=url)
+            self.lookup.return_value = preview.InstagramSource(video_url=url)
             for _ in range(2):
                 self.assertEqual((await self.client.get('/ig/reel/' + key)).status, 503)
         self.assertEqual(self.lookup.await_count, 2)

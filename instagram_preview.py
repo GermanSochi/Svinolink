@@ -11,7 +11,9 @@ import aiohttp
 from aiohttp import web
 
 from bot_stats import bot_stats
-from instagram_download import PROXY_ENABLED, InstagramSource, _ytdlp_source
+from instagram_download import (
+    PROXY_ENABLED, InstagramSource, _download_semaphore, _ytdlp_source, download_muxed_source, remove_file,
+)
 
 logger = logging.getLogger(__name__)
 CRAWLER = 'TelegramBot (like TwitterBot)'
@@ -89,7 +91,7 @@ class PublicReels:
                                                      'connection refused', 'unavailable') if term in detail), type(exc).__name__)
                     failures.append(reason)
                     continue
-                if not source or not _cdn_url(source.video_url):
+                if not source or not _cdn_url(source.video_url) or (source.audio_url and not _cdn_url(source.audio_url)):
                     if source:
                         suffix = '.'.join((urlsplit(source.video_url).hostname or '').split('.')[-2:])
                         failures.append('unsupported_media_host:' + suffix)
@@ -119,11 +121,26 @@ class PublicReels:
 public_reels = PublicReels()
 
 
+class _TemporaryVideo(web.FileResponse):
+    async def prepare(self, request):
+        try:
+            return await super().prepare(request)
+        finally:
+            remove_file(self._path)
+
+
 async def serve_public_reel(request: web.Request) -> web.Response:
     media = await public_reels.get(request.match_info['code'])
     if not media:
         return web.Response(status=503, text='Видео временно недоступно.',
                             headers={'Cache-Control': 'no-store', 'Retry-After': '5'})
+    if media.audio_url:
+        try:
+            async with _download_semaphore:
+                path = await download_muxed_source(media, f"https://www.instagram.com/reel/{request.match_info['code']}/")
+        except (aiohttp.ClientError, OSError, ValueError):
+            return web.Response(status=503, headers={'Cache-Control': 'no-store', 'Retry-After': '5'})
+        return _TemporaryVideo(path, headers={'Content-Type': 'video/mp4', 'Cache-Control': 'no-store'})
     # Telegram and browsers fetch the MP4 directly, including range requests.
     return web.Response(status=302, headers={'Location': media.video_url, 'Cache-Control': 'no-store',
                                              'Referrer-Policy': 'no-referrer'})

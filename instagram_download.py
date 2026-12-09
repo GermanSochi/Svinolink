@@ -547,6 +547,7 @@ class InstagramSource:
     caption: str = ""
     size: int | None = None
     direct_connection: bool = False
+    audio_url: str = ""
 
 
 async def _private_source(url: str) -> InstagramSource | None:
@@ -610,6 +611,8 @@ async def _private_source(url: str) -> InstagramSource | None:
 async def _download_source(source: InstagramSource, post_url: str) -> tuple[list[Path], str]:
     from bot_messages import video_too_heavy_message
 
+    if source.audio_url:
+        return [await download_muxed_source(source, post_url)], source.caption
     urls = (source.video_url,) if source.video_url else source.photo_urls
     paths: list[Path] = []
     try:
@@ -692,29 +695,59 @@ async def _run_ytdlp(url: str, work: str, options: list[str], timeout: int, *,
 
 async def _ytdlp_source(url: str, *, public: bool, via_proxy: bool = False) -> InstagramSource | None:
     with tempfile.TemporaryDirectory() as work:
-        options = ["--dump-single-json", "-f", "b[ext=mp4][protocol=https]"]
+        options = ["--dump-single-json", "-f", "b[ext=mp4][protocol=https]/bv[ext=mp4][protocol=https]"]
         raw = await _run_ytdlp(url, work, options, timeout=12, public=public, via_proxy=via_proxy)
     info = json.loads(raw)
     if "entries" in info:
         info = next((entry for entry in info["entries"] if entry), {})
-    direct = info.get("url") or ""
-    if (
-        urlsplit(direct).scheme != "https"
-        or info.get("protocol") != "https"
-        or info.get("ext") != "mp4"
-        or info.get("acodec") == "none"
-        or info.get("vcodec") == "none"
-        or info.get("requested_formats")
-    ):
-        if public:
-            from bot_stats import bot_stats
-            from yt_dlp.version import __version__
-            bot_stats.record_error(f"Public format ({__version__}): protocol={info.get('protocol')}, "
-                                   f"ext={info.get('ext')}, audio={info.get('acodec') != 'none'}, "
-                                   f"video={info.get('vcodec') != 'none'}, selected={bool(direct)}")
+    return _source_from_formats(info, direct_connection=public and not via_proxy)
+
+
+def _source_from_formats(info: dict, *, direct_connection: bool) -> InstagramSource | None:
+    # yt-dlp lists formats in increasing order of preference. A selected video-only
+    # track may coexist with a complete MP4 or a separate AAC audio track.
+    formats = [info, *reversed(info.get("formats") or [])]
+    streams = [f for f in formats if f.get("protocol") == "https"
+               and urlsplit(f.get("url") or "").scheme == "https" and not f.get("requested_formats")]
+    videos = [f for f in streams if f.get("ext") == "mp4" and f.get("vcodec") != "none"]
+    if not videos:
         return None
-    return InstagramSource(video_url=direct, size=info.get("filesize"), caption=info.get("description") or "",
-                           direct_connection=public and not via_proxy)
+    video = next((f for f in videos if f.get("acodec") != "none"), videos[0])
+    audio_url = ""
+    if video.get("acodec") == "none":
+        audio_url = next((f["url"] for f in streams if f.get("ext") == "m4a"
+                          and f.get("vcodec") == "none" and f.get("acodec") != "none"), "")
+    return InstagramSource(video_url=video["url"], audio_url=audio_url, size=video.get("filesize"),
+                           caption=info.get("description") or "", direct_connection=direct_connection)
+
+
+async def download_muxed_source(source: InstagramSource, post_url: str) -> Path:
+    tracks = []
+    try:
+        for url in (source.video_url, source.audio_url):
+            paths, _ = await _download_source(InstagramSource(video_url=url, direct_connection=source.direct_connection), post_url)
+            tracks.extend(paths)
+        with tempfile.TemporaryDirectory(dir=_downloads_dir()) as work:
+            output = Path(work) / "media.mp4"
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(tracks[0]), "-i", str(tracks[1]),
+                "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-movflags", "+faststart", str(output),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            try:
+                await asyncio.wait_for(proc.wait(), 30)
+            finally:
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    await proc.wait()
+            if proc.returncode or not output.is_file():
+                raise ValueError("Could not combine Instagram tracks")
+            check_file_size(output, source_url=post_url)
+            return output.replace(_dest_path())
+    finally:
+        remove_files(tracks)
 
 
 async def resolve_instagram_source(url: str) -> InstagramSource | None:

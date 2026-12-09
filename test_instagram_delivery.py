@@ -9,10 +9,11 @@ from unittest.mock import AsyncMock, Mock, call, patch
 
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
-from aiogram.methods import EditMessageMedia, EditMessageText, SendMessage, SendVideo
+from aiogram.methods import DeleteMessage, EditMessageMedia, EditMessageText, SendMediaGroup, SendMessage, SendVideo
 from aiogram.types import Chat, FSInputFile, Message, MessageEntity, Update, User, Video
 
 import chat_handlers
+from instagram_album import Album, Slide
 import instagram_download as downloader
 import instagram_native as native
 from bot_stats import BotStats
@@ -45,6 +46,8 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.download = self.enterContext(patch.object(native, '_download_source', new_callable=AsyncMock))
         self.page_download = self.enterContext(patch.object(native, '_download_ytdlp_video', new_callable=AsyncMock))
         self.page_download.side_effect = RuntimeError('No public video')
+        self.album = self.enterContext(patch.object(native, 'find_album', new_callable=AsyncMock))
+        self.album.return_value = None
         self.chat = Chat(id=-10, type='supergroup')
         self.dp = Dispatcher()
         self.dp.message.register(chat_handlers.handle_instagram_link, chat_handlers.IG_LINK_FILTER)
@@ -109,7 +112,7 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(native, '_FIRST_FRAME_DELAY', 0.001), patch.object(native, '_FRAME_INTERVAL', 0.002):
             await self.post()
         self.assertEqual(set(frames), set(native._PIG_FRAMES))
-        self.assertEqual(frames[0], frames[-1])
+        self.assertEqual(frames[0], frames[len(native._PIG_FRAMES)])
         self.assertEqual(sum(isinstance(m, SendMessage) for m in self.methods), 1)
         self.assertEqual(self.stats.video_deliveries['url']['count'], 1)
 
@@ -356,6 +359,21 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.methods[-1].link_preview_options.url, instagram_preview_url(POST))
         self.assertIsInstance(self.methods[-1], EditMessageText)
         self.download.assert_not_awaited()
+
+    async def test_post_with_img_index_replies_with_album_even_if_old_video_is_cached(self):
+        album = Album(tuple(Slide(False, f'{MP4}/{i}') for i in range(7)), 'Подпись', False)
+        self.album.return_value = album
+        self.store.get_cached_video.return_value = ('old-single-slide', '')
+        @asynccontextmanager
+        async def files(album, url):
+            yield [Path(str(i)) for i in range(len(album.slides))]
+        with patch.object(native, 'album_files', files):
+            await self.post('https://www.instagram.com/p/DgexX3jjh5I/?img_index=1')
+        self.assertEqual([type(m) for m in self.methods], [SendMessage, SendMediaGroup, DeleteMessage])
+        self.assertEqual(self.methods[1].reply_parameters.message_id, 21)
+        self.assertEqual(self.methods[2].message_id, 71)
+        self.assertEqual(self.stats.last_album['slides'], 7)
+        self.primary.assert_not_awaited()
 
     async def test_redelivered_update_is_ignored(self):
         await asyncio.gather(self.post(), self.post())
