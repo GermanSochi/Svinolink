@@ -29,7 +29,7 @@ class BotStats:
     last_download: DownloadStat | None = None
     recent_downloads: deque[DownloadStat] = field(default_factory=lambda: deque(maxlen=20))
     recent_errors: deque[str] = field(default_factory=lambda: deque(maxlen=15))
-    video_deliveries: dict[str, tuple[int, int]] = field(default_factory=dict)
+    video_deliveries: dict[str, dict[str, int]] = field(default_factory=dict)
     last_ig_preview_ms: int | None = None
     _lock: Lock = field(default_factory=Lock, repr=False)
 
@@ -48,10 +48,12 @@ class BotStats:
         with self._lock:
             self.messages_processed += 1
 
-    def record_video_delivery(self, method: str, elapsed_ms: int) -> None:
+    def record_video_delivery(self, method: str, elapsed_ms: int, telegram_ms: int) -> None:
         with self._lock:
-            count, _ = self.video_deliveries.get(method, (0, 0))
-            self.video_deliveries[method] = (count + 1, elapsed_ms)
+            count = self.video_deliveries.get(method, {}).get("count", 0)
+            self.video_deliveries[method] = {
+                "count": count + 1, "last_ms": elapsed_ms, "telegram_ms": telegram_ms,
+            }
 
     def record_instagram_preview(self, elapsed_ms: int) -> None:
         with self._lock:
@@ -72,10 +74,7 @@ class BotStats:
                 "uptime_seconds": uptime,
                 "messages": self.messages_processed,
                 "last_ig_preview_ms": self.last_ig_preview_ms,
-                "video_deliveries": {
-                    method: {"count": count, "last_ms": elapsed}
-                    for method, (count, elapsed) in self.video_deliveries.items()
-                },
+                "video_deliveries": self.video_deliveries.copy(),
                 "ig_attempts": self.instagram_attempts,
                 "ig_success": self.instagram_success,
                 "ig_fail": self.instagram_fail,

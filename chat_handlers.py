@@ -7,7 +7,6 @@ import os
 import re
 import io
 import time
-from contextlib import asynccontextmanager
 from pathlib import Path
 from weakref import WeakValueDictionary
 
@@ -148,7 +147,7 @@ def _redact_secrets(text: str) -> str:
 
 TELEGRAM_URL_MAX_BYTES = 20 * 1024 * 1024
 TELEGRAM_MAX_BYTES = 52_428_800
-IG_PREVIEW_DELAY = 4.0
+IG_PREVIEW_DELAY = 1.0
 
 _bot_id: int | None = None
 
@@ -255,6 +254,9 @@ class InstagramReply:
         self.preview: Message | None = None
         self.started = time.monotonic()
         self.preview_attempted = False
+        self.preview_task: asyncio.Task | None = None
+        self.stop_timer = asyncio.Event()
+        self.sent_separately = False
 
     async def send_preview(self) -> None:
         from bot_stats import bot_stats
@@ -266,6 +268,7 @@ class InstagramReply:
         bot_stats.record_instagram_preview(round((time.monotonic() - self.started) * 1000))
 
     async def on_failure(self, reason: str) -> None:
+        await self.stop_preview_timer()
         if self.preview is None:
             if self.preview_url and not self.preview_attempted:
                 try:
@@ -275,31 +278,35 @@ class InstagramReply:
                     pass
             await self.message.reply(reason)
 
-    @asynccontextmanager
-    async def fetching(self):
-        if not self.preview_url or self.preview_attempted:
-            yield
-            return
-        finished = asyncio.Event()
+    def schedule_preview(self) -> None:
+        if self.preview_url:
+            self.preview_task = asyncio.create_task(self._preview_if_slow())
 
-        async def preview_if_slow():
-            try:
-                remaining = self.started + IG_PREVIEW_DELAY - time.monotonic()
-                await asyncio.wait_for(finished.wait(), max(0, remaining))
-            except asyncio.TimeoutError:
-                if not finished.is_set():
-                    self.preview_attempted = True
-                    try:
-                        await asyncio.wait_for(self.send_preview(), timeout=10)
-                    except (TelegramAPIError, asyncio.TimeoutError) as exc:
-                        logger.info("Early Instagram preview unavailable: %s", type(exc).__name__)
-
-        task = asyncio.create_task(preview_if_slow())
+    async def _preview_if_slow(self) -> None:
+        remaining = self.started + IG_PREVIEW_DELAY - time.monotonic()
         try:
-            yield
-        finally:
-            finished.set()
-            await task
+            await asyncio.wait_for(self.stop_timer.wait(), max(0, remaining))
+        except asyncio.TimeoutError:
+            if not self.stop_timer.is_set():
+                self.preview_attempted = True
+                try:
+                    await asyncio.wait_for(self.send_preview(), timeout=12)
+                except (TelegramAPIError, asyncio.TimeoutError) as exc:
+                    logger.info("Early Instagram preview unavailable: %s", type(exc).__name__)
+
+    async def stop_preview_timer(self) -> None:
+        self.stop_timer.set()
+        if self.preview_task is not None:
+            await self.preview_task
+
+    async def finish(self) -> None:
+        await self.stop_preview_timer()
+        # A standalone send may already have been in flight when the preview arrived.
+        if self.sent_separately and self.preview is not None:
+            try:
+                await self.preview.delete()
+            except TelegramAPIError as exc:
+                logger.info("Could not remove temporary Instagram preview: %s", type(exc).__name__)
 
 
 async def _send_with_flood_retry(send, **kwargs):
@@ -317,10 +324,13 @@ async def _send_ig_video(reply: InstagramReply, video: str | FSInputFile) -> Mes
         media = InputMediaVideo(media=video, caption=_build_caption(), supports_streaming=True)
         return await _send_with_flood_retry(reply.preview.edit_media, media=media)
     message = reply.message
-    return await _send_with_flood_retry(
+    sent = await _send_with_flood_retry(
         message.answer_video, video=video, caption=_build_caption(),
         reply_to_message_id=message.message_id, supports_streaming=True,
     )
+    reply.sent_separately = True
+    reply.stop_timer.set()
+    return sent
 
 
 async def _upload_ig_media(reply: InstagramReply, file_paths: list[Path]) -> Message | None:
@@ -331,12 +341,8 @@ async def _upload_ig_media(reply: InstagramReply, file_paths: list[Path]) -> Mes
             for i, path in enumerate(file_paths[:10])
         ]
         await _send_with_flood_retry(message.answer_media_group, media=media, reply_to_message_id=message.message_id)
-        if reply.preview is not None:
-            # Telegram cannot turn a single message into an album.
-            try:
-                await reply.preview.delete()
-            except TelegramAPIError as exc:
-                logger.info("Could not remove album preview: %s", type(exc).__name__)
+        reply.sent_separately = True
+        reply.stop_timer.set()
     elif is_photo_file(file_paths[0]):
         photo = FSInputFile(file_paths[0])
         if reply.preview is not None:
@@ -344,6 +350,8 @@ async def _upload_ig_media(reply: InstagramReply, file_paths: list[Path]) -> Mes
         else:
             await _send_with_flood_retry(message.answer_photo, photo=photo,
                                         caption=_build_caption(), reply_to_message_id=message.message_id)
+            reply.sent_separately = True
+            reply.stop_timer.set()
     else:
         return await _send_ig_video(reply, FSInputFile(file_paths[0]))
     return None
@@ -361,9 +369,11 @@ async def _deliver_ig_media(reply: InstagramReply, bot: Bot, clean_url: str, key
     if cached:
         file_id, caption = cached
         try:
+            send_started = time.monotonic()
             await _send_ig_video(reply, file_id)
-            elapsed = time.monotonic() - start
-            bot_stats.record_video_delivery("file_id", round(elapsed * 1000))
+            confirmed = time.monotonic()
+            elapsed = confirmed - start
+            bot_stats.record_video_delivery("file_id", round(elapsed * 1000), round((confirmed - send_started) * 1000))
             logger.info("IG delivered via file_id in %.3fs", elapsed)
             return caption
         except TelegramBadRequest as exc:
@@ -372,9 +382,10 @@ async def _deliver_ig_media(reply: InstagramReply, bot: Bot, clean_url: str, key
                 raise
             await asyncio.to_thread(store.discard_cached_video, bot.id, key, file_id)
 
+    reply.schedule_preview()
     source = None
     try:
-        async with reply.fetching(), _download_semaphore:
+        async with _download_semaphore:
             source = await resolve_instagram_source(clean_url)
     except Exception as exc:
         logger.info("No direct Instagram media: %s", type(exc).__name__)
@@ -383,6 +394,7 @@ async def _deliver_ig_media(reply: InstagramReply, bot: Bot, clean_url: str, key
     method = "telegram-url"
     if source and source.video_url and (source.size is None or source.size <= TELEGRAM_URL_MAX_BYTES):
         try:
+            send_started = time.monotonic()
             sent = await _send_ig_video(reply, source.video_url)
         except (TelegramBadRequest, TelegramEntityTooLarge):
             logger.info("Telegram rejected the direct URL; uploading locally")
@@ -395,7 +407,7 @@ async def _deliver_ig_media(reply: InstagramReply, bot: Bot, clean_url: str, key
     if sent is None:
         method = "upload"
         try:
-            async with reply.fetching(), _download_semaphore:
+            async with _download_semaphore:
                 file_paths, caption = await asyncio.wait_for(
                     download_instagram_video(clean_url, source=source, source_lookup_done=True),
                     timeout=DOWNLOAD_TOTAL_TIMEOUT_SEC,
@@ -416,13 +428,15 @@ async def _deliver_ig_media(reply: InstagramReply, bot: Bot, clean_url: str, key
             if sum(os.path.getsize(p) for p in file_paths) > TELEGRAM_MAX_BYTES:
                 await reply.on_failure(video_too_heavy_message(clean_url))
                 return None
+            send_started = time.monotonic()
             sent = await _upload_ig_media(reply, file_paths)
         finally:
             remove_files(file_paths)
 
     if sent is not None and sent.video:
-        elapsed = time.monotonic() - start
-        bot_stats.record_video_delivery(method, round(elapsed * 1000))
+        confirmed = time.monotonic()
+        elapsed = confirmed - start
+        bot_stats.record_video_delivery(method, round(elapsed * 1000), round((confirmed - send_started) * 1000))
         logger.info("IG delivered via %s in %.3fs", method, elapsed)
         await asyncio.to_thread(store.cache_video, bot.id, key, sent.video.file_id, caption)
     return caption
@@ -434,22 +448,24 @@ async def _ig_process(message: Message, bot: Bot, clean_url: str) -> None:
     key = instagram_media_key(clean_url)
     reply = InstagramReply(message, clean_url)
     lock = _ig_media_locks.setdefault((bot.id, key), asyncio.Lock())
-    async with lock:
-        try:
+    try:
+        async with lock:
             caption = await _deliver_ig_media(reply, bot, clean_url, key)
-        except TelegramEntityTooLarge:
-            await reply.on_failure(video_too_heavy_message(clean_url))
-            return
-        except (TelegramNetworkError, TelegramServerError, asyncio.TimeoutError):
-            bot_stats.record_error("IG send outcome unknown; not resending")
-            return
-        except TelegramRetryAfter:
-            bot_stats.record_error("IG send flood retries exhausted")
-            return
-        except TelegramBadRequest as exc:
-            bot_stats.record_error("IG media rejected by Telegram")
-            await reply.on_failure(map_instagram_error(exc, clean_url))
-            return
+    except TelegramEntityTooLarge:
+        await reply.on_failure(video_too_heavy_message(clean_url))
+        return
+    except (TelegramNetworkError, TelegramServerError, asyncio.TimeoutError):
+        bot_stats.record_error("IG send outcome unknown; not resending")
+        return
+    except TelegramRetryAfter:
+        bot_stats.record_error("IG send flood retries exhausted")
+        return
+    except TelegramBadRequest as exc:
+        bot_stats.record_error("IG media rejected by Telegram")
+        await reply.on_failure(map_instagram_error(exc, clean_url))
+        return
+    finally:
+        await reply.finish()
     if caption is None:
         return
     await _maybe_send_joke_stickers(message, bot)

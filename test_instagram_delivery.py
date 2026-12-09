@@ -225,6 +225,63 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.msg.answer_video.assert_not_awaited()
         self.assertIsNone(self.store.get_cached_video(42, instagram_media_key(REEL)))
 
+    async def test_direct_send_stays_in_flight_while_preview_is_shown(self):
+        import chat_handlers
+
+        self.resolve.return_value = downloader.InstagramSource(video_url="https://cdn.example/clip.mp4")
+        preview = SimpleNamespace(delete=AsyncMock(), edit_media=AsyncMock())
+        send_started, preview_shown = asyncio.Event(), asyncio.Event()
+
+        async def send(**kwargs):
+            send_started.set()
+            await asyncio.wait_for(preview_shown.wait(), 1)
+            return self.sent
+
+        async def show(*args, **kwargs):
+            self.assertTrue(send_started.is_set())
+            preview_shown.set()
+            return preview
+
+        self.msg.answer_video.side_effect = send
+        self.msg.reply.side_effect = show
+        with patch.object(chat_handlers, "IG_PREVIEW_DELAY", 0.02):
+            await self.process(self.msg, self.bot, REEL)
+        self.msg.answer_video.assert_awaited_once()
+        self.msg.reply.assert_awaited_once()
+        preview.delete.assert_awaited_once()
+        preview.edit_media.assert_not_awaited()
+        self.assertEqual(self.store.get_cached_video(42, instagram_media_key(REEL)), ("telegram-id", ""))
+        timing = self.stats.snapshot()["video_deliveries"]["telegram-url"]
+        self.assertGreater(timing["telegram_ms"], 0)
+        self.assertLessEqual(timing["telegram_ms"], timing["last_ms"])
+
+    async def test_slow_rejection_upgrades_the_existing_preview_with_upload(self):
+        import chat_handlers
+
+        self.resolve.return_value = downloader.InstagramSource(video_url="https://cdn.example/clip.mp4")
+        preview = SimpleNamespace(delete=AsyncMock(), edit_media=AsyncMock(return_value=self.sent))
+        shown = asyncio.Event()
+
+        async def show(*args, **kwargs):
+            shown.set()
+            return preview
+
+        async def reject(**kwargs):
+            await asyncio.wait_for(shown.wait(), 1)
+            raise TelegramBadRequest(SendVideo(chat_id=-1, video="fixture"), "failed to get HTTP URL content")
+
+        path = self.video()
+        self.msg.reply.side_effect = show
+        self.msg.answer_video.side_effect = reject
+        with patch.object(chat_handlers, "IG_PREVIEW_DELAY", 0.01), patch.object(
+            downloader, "download_instagram_video", return_value=([path], ""),
+        ):
+            await self.process(self.msg, self.bot, REEL)
+        self.msg.reply.assert_awaited_once()
+        self.msg.answer_video.assert_awaited_once()
+        self.assertEqual(preview.edit_media.await_args.kwargs["media"].media.path, path)
+        preview.delete.assert_not_awaited()
+
 
 class InstagramSourceTests(unittest.IsolatedAsyncioTestCase):
     async def test_public_lookup_finishes_while_private_lookup_is_stalled(self):
