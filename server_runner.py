@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+
+import native_smoke
 from contextlib import suppress
 from functools import partial
 
@@ -68,6 +70,7 @@ def build_app(bot: Bot, dp: Dispatcher, *, webhook: bool) -> web.Application:
             "status": "ok",
             "bot": "svinolink",
             "version": settings.app_version,
+            "preview_comparison": native_smoke.results,
             "svin_hourly_limit": HOURLY_LIMIT,
             "miniapp_manual_input": "manualChatId" in miniapp_html,
             "miniapp": "on" if settings.miniapp_url else "off",
@@ -140,6 +143,8 @@ def build_app(bot: Bot, dp: Dispatcher, *, webhook: bool) -> web.Application:
             with suppress(Exception):
                 await init_game_db()
             hooked = await apply_webhook(bot)
+            app["native_smoke"] = asyncio.create_task(native_smoke.run(bot))
+            app["native_smoke"].add_done_callback(partial(_task_error_logger, "native_smoke"))
             await configure_bot(bot)
             app["style_task"] = asyncio.create_task(daily_style_loop())
             app["keepalive_task"] = asyncio.create_task(_self_ping_loop(settings.port))
@@ -151,7 +156,7 @@ def build_app(bot: Bot, dp: Dispatcher, *, webhook: bool) -> web.Application:
                         route, settings.miniapp_url or "off", SELF_PING_INTERVAL)
 
         async def on_shutdown(app: web.Application) -> None:
-            for key in ("style_task", "keepalive_task", "cookie_health_task"):
+            for key in ("style_task", "keepalive_task", "cookie_health_task", "native_smoke"):
                 task = app.get(key)
                 if task:
                     task.cancel()
