@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from dataclasses import dataclass
@@ -263,6 +264,12 @@ async def init_chat_memory() -> None:
 
             await ensure_trigger_tables(conn)
             await ensure_style_table(conn)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS instagram_file_ids (
+                    bot_id bigint NOT NULL, shortcode text NOT NULL, file_id text NOT NULL,
+                    PRIMARY KEY (bot_id, shortcode)
+                )
+            """)
         logger.info("Supabase chat_history + chat_triggers + chat_style ready")
     except Exception as exc:
         _pool = None
@@ -273,6 +280,33 @@ async def init_chat_memory() -> None:
             url_hint(url),
             exc_info=True,
         )
+
+
+async def _reel_cache_query(sql: str, *args):
+    """The local file cache keeps working while Postgres is offline."""
+    if _pool is not None:
+        try:
+            async with asyncio.timeout(1):
+                return await _pool.fetchval(sql, *args)
+        except (TimeoutError, OSError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
+            logger.info("Reel cache unavailable: %s", type(exc).__name__)
+    return None
+
+
+async def get_reel_file_id(bot_id: int, code: str) -> str | None:
+    return await _reel_cache_query(
+        "SELECT file_id FROM instagram_file_ids WHERE bot_id=$1 AND shortcode=$2", bot_id, code)
+
+
+async def save_reel_file_id(bot_id: int, code: str, file_id: str) -> None:
+    await _reel_cache_query(
+        """INSERT INTO instagram_file_ids VALUES ($1, $2, $3) ON CONFLICT (bot_id, shortcode)
+           DO UPDATE SET file_id=EXCLUDED.file_id""", bot_id, code, file_id)
+
+
+async def forget_reel_file_id(bot_id: int, code: str, file_id: str) -> None:
+    await _reel_cache_query(
+        "DELETE FROM instagram_file_ids WHERE bot_id=$1 AND shortcode=$2 AND file_id=$3", bot_id, code, file_id)
 
 
 async def _ping_connection(conn: asyncpg.Connection) -> tuple[bool, str]:

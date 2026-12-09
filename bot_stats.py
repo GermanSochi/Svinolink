@@ -30,6 +30,7 @@ class BotStats:
     recent_downloads: deque[DownloadStat] = field(default_factory=lambda: deque(maxlen=20))
     recent_errors: deque[str] = field(default_factory=lambda: deque(maxlen=15))
     video_deliveries: dict[str, dict[str, int]] = field(default_factory=dict)
+    last_ig_ack_ms: int | None = None
     last_ig_preview_ms: int | None = None
     _lock: Lock = field(default_factory=Lock, repr=False)
 
@@ -55,6 +56,10 @@ class BotStats:
                 "count": count + 1, "last_ms": elapsed_ms, "telegram_ms": telegram_ms,
             }
 
+    def record_video_ack(self, elapsed_ms: int) -> None:
+        with self._lock:
+            self.last_ig_ack_ms = elapsed_ms
+
     def record_instagram_preview(self, elapsed_ms: int) -> None:
         with self._lock:
             self.last_ig_preview_ms = elapsed_ms
@@ -73,6 +78,7 @@ class BotStats:
                 "uptime": f"{hours}ч {mins}м {secs}с",
                 "uptime_seconds": uptime,
                 "messages": self.messages_processed,
+                "last_ig_ack_ms": self.last_ig_ack_ms,
                 "last_ig_preview_ms": self.last_ig_preview_ms,
                 "video_deliveries": self.video_deliveries.copy(),
                 "ig_attempts": self.instagram_attempts,

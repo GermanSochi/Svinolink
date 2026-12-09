@@ -6,10 +6,9 @@ import logging
 import re
 import io
 import time
-from urllib.parse import urlsplit
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import BaseFilter, StateFilter
 from aiogram.types import CallbackQuery, LinkPreviewOptions, Message
 from aiogram.utils.formatting import BlockQuote, Bold, Italic, Text, TextLink, as_list
@@ -49,7 +48,7 @@ from personality_commands import try_personality_or_roster
 from web_search_handlers import try_web_search_reply
 from message_urls import url_from_message
 from instagram_urls import instagram_preview_url
-from instagram_preview import backup_url, primary_available, public_reels
+from instagram_native import deliver_video
 from trigger_queries import is_trigger_list_question
 from yandex_router import route_intent
 from games import execute_game_action
@@ -218,42 +217,35 @@ async def handle_instagram_link(message: Message, bot: Bot) -> None:
     if guard_key in _ig_handled:
         return
     _ig_handled[guard_key] = now
-    primary = instagram_preview_url(clean_url) or clean_url
-    backup = backup_url(clean_url)
-    candidates = [primary]
-    if backup:
-        candidates = [primary, backup] if await primary_available(primary) else [backup]
-    try:
-        for url in candidates:
-            if url == backup and not await public_reels.get(url.rsplit("/", 1)[1]):
-                continue
-            options = LinkPreviewOptions(url=url, prefer_large_media=True, show_above_text=True, is_disabled=False)
-            try:
-                await _reply_with_preview(message, options)
-            except TelegramBadRequest as exc:
-                if not any(term in exc.message.lower() for term in ("url", "preview", "webpage", "web page")):
-                    raise
-                continue
-            elapsed = round((time.monotonic() - now) * 1000)
-            bot_stats.record_instagram_preview(elapsed)
-            logger.info("Instagram preview sent via %s in %d ms", "render" if url == backup else urlsplit(url).hostname, elapsed)
-            break
-        else:
+    primary = instagram_preview_url(clean_url)
+    if primary:
+        await deliver_video(message, bot, clean_url, primary, _instagram_footer())
+    else:
+        options = LinkPreviewOptions(url=clean_url, prefer_large_media=True, show_above_text=True, is_disabled=False)
+        try:
+            await _reply_with_preview(message, options)
+        except TelegramBadRequest as exc:
+            if not any(term in exc.message.lower() for term in ("url", "preview", "webpage", "web page")):
+                raise
             await _reply_with_preview(message, LinkPreviewOptions(is_disabled=True))
-            bot_stats.record_error("Instagram preview unavailable")
-    except TelegramAPIError as exc:
-        bot_stats.record_error(f"Instagram link reply failed: {type(exc).__name__}")
-        raise
+            bot_stats.record_error("Instagram link preview rejected")
+        else:
+            bot_stats.record_instagram_preview(round((time.monotonic() - now) * 1000))
     await _maybe_send_joke_stickers(message, bot)
 
 
-async def _reply_with_preview(message: Message, options: LinkPreviewOptions) -> None:
-    lines: list[Text] = [TextLink("Донат свину", url=_DONATION_URL)]
-    if options.is_disabled:
-        lines.insert(0, Text("Превью недоступно."))
+def _instagram_footer() -> Text:
+    lines = [TextLink("Донат свину", url=_DONATION_URL)]
     if datetime.date.today() <= _AD_UNTIL:
         lines.extend([Text("──────────"), BlockQuote(Bold(Italic(_AD_TEXT)))])
-    content = as_list(*lines, sep="\n\n").as_kwargs()
+    return as_list(*lines, sep="\n\n")
+
+
+async def _reply_with_preview(message: Message, options: LinkPreviewOptions) -> None:
+    footer = _instagram_footer()
+    if options.is_disabled:
+        footer = as_list(Text("Превью недоступно."), footer, sep="\n\n")
+    content = footer.as_kwargs()
     for attempt in range(3):
         try:
             await message.reply(**content, link_preview_options=options)

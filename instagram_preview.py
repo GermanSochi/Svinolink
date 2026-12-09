@@ -10,9 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 import aiohttp
 from aiohttp import web
 
-from config import settings
-from instagram_download import _ytdlp_source
-from instagram_urls import instagram_preview_url
+from instagram_download import InstagramSource, _ytdlp_source
 
 logger = logging.getLogger(__name__)
 CRAWLER = 'TelegramBot (like TwitterBot)'
@@ -29,17 +27,7 @@ def _cdn_url(url: str) -> bool:
         return False
 
 
-def backup_url(original: str) -> str | None:
-    kk = instagram_preview_url(original)
-    if not kk or not settings.app_base_url:
-        return None
-    path = urlsplit(kk).path
-    if not path.startswith('/reel/') or len(path.split('/')[-1]) > 32:
-        return None
-    return f'{settings.app_base_url}/ig{path}'
-
-
-async def primary_available(url: str) -> bool:
+async def primary_media(url: str) -> InstagramSource | None:
     # KK redirects Telegram to the media. A generic HTML/login page is not a Reel.
     headers = {'User-Agent': CRAWLER, 'Range': 'bytes=0-31'}
     try:
@@ -49,15 +37,24 @@ async def primary_available(url: str) -> bool:
                     if response.status in (301, 302, 303, 307, 308):
                         url = response.headers.get('Location', '')
                         if not _cdn_url(url):
-                            return False
+                            return None
                         continue
-                    if response.status in (200, 206) and response.content_type in ('video/mp4', 'application/octet-stream'):
+                    if response.status not in (200, 206):
+                        return None
+                    if response.content_type.startswith('image/'):
+                        return InstagramSource(photo_urls=(url,), direct_connection=True)
+                    if response.content_type in ('video/mp4', 'application/octet-stream'):
                         prefix = await response.content.readexactly(12)
-                        return prefix[4:8] == b'ftyp'
-                    return False
+                        if prefix[4:8] == b'ftyp':
+                            total = response.headers.get('Content-Range', '').split('/')[-1]
+                            size = int(total) if total.isdecimal() else None
+                            if response.status == 200:
+                                size = response.content_length
+                            return InstagramSource(video_url=url, size=size, direct_connection=True)
+                    return None
     except (TimeoutError, aiohttp.ClientError, OSError, asyncio.IncompleteReadError):
         pass
-    return False
+    return None
 
 
 class PublicReels:
