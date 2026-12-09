@@ -10,7 +10,11 @@ from weakref import WeakValueDictionary
 
 import aiohttp
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramEntityTooLarge, TelegramRetryAfter
+from aiogram.exceptions import (
+    TelegramAPIError, TelegramBadRequest, TelegramEntityTooLarge, TelegramNetworkError,
+    TelegramRetryAfter, TelegramServerError,
+)
+from aiogram.methods import EditMessageMedia, EditMessageText
 from aiogram.types import FSInputFile, InputMediaVideo, LinkPreviewOptions, Message
 from aiogram.utils.formatting import Code, Text
 
@@ -18,12 +22,14 @@ from bot_stats import bot_stats
 from chat_memory import forget_reel_file_id, get_reel_file_id, save_reel_file_id
 from deps import store
 from instagram_download import (
-    TELEGRAM_MAX_BYTES, InstagramSource, MediaTooLargeError, _download_semaphore, _download_source, remove_files,
+    PROXY_ENABLED, TELEGRAM_MAX_BYTES, MediaTooLargeError, _download_semaphore, _download_source,
+    _download_ytdlp_video, remove_files,
 )
 from instagram_preview import primary_media, public_reels
 
 logger = logging.getLogger(__name__)
 URL_MAX_BYTES = 20 * 1024 * 1024
+_RETRY_DELAYS = (2, 5)
 _reel_locks: WeakValueDictionary = WeakValueDictionary()
 _FIRST_FRAME_DELAY = 0.5
 _FRAME_INTERVAL = 1.0
@@ -96,13 +102,27 @@ def _elapsed(start: float) -> int:
 
 
 async def _call(bot, method):
-    for attempt in range(3):
+    edit = isinstance(method, (EditMessageMedia, EditMessageText))
+    uncertain = False
+    for attempt in range(len(_RETRY_DELAYS) + 1):
         try:
             return await bot(method)
         except TelegramRetryAfter as exc:
-            if attempt == 2:
+            if attempt == len(_RETRY_DELAYS):
                 raise
             await asyncio.sleep(exc.retry_after + 1)
+        except TelegramEntityTooLarge:
+            raise
+        except (TelegramNetworkError, TelegramServerError, TimeoutError):
+            if not edit or attempt == len(_RETRY_DELAYS):
+                raise
+            uncertain = True
+            await asyncio.sleep(_RETRY_DELAYS[attempt])
+        except TelegramBadRequest as exc:
+            if uncertain and 'message is not modified' in exc.message.lower():
+                # The earlier edit reached Telegram, but its Message/file_id was lost in transit.
+                return True
+            raise
 
 
 async def _cached(bot, message, code, caption, *, edit=False):
@@ -129,17 +149,19 @@ async def _cached(bot, message, code, caption, *, edit=False):
     return sent
 
 
-async def _attach(bot, status, source, caption, original_url):
-    def edit(media):
-        return status.edit_media(media=InputMediaVideo(media=media, supports_streaming=True, **caption))
+async def _edit_video(bot, status, media, caption, route):
+    edit = status.edit_media(media=InputMediaVideo(media=media, supports_streaming=True, **caption))
+    start = time.monotonic()
+    sent = await _call(bot, edit)
+    return sent, route, _elapsed(start)
 
+
+async def _attach(bot, status, source, caption, original_url):
     if source.size and source.size > TELEGRAM_MAX_BYTES:
         raise MediaTooLargeError()
     if source.size is None or source.size <= URL_MAX_BYTES:
         try:
-            start = time.monotonic()
-            sent = await _call(bot, edit(source.video_url))
-            return sent, 'url', _elapsed(start)
+            return await _edit_video(bot, status, source.video_url, caption, 'url')
         except TelegramEntityTooLarge:
             pass
         except TelegramBadRequest as exc:
@@ -148,11 +170,58 @@ async def _attach(bot, status, source, caption, original_url):
     async with _download_semaphore:
         paths, _ = await _download_source(source, original_url)
         try:
-            start = time.monotonic()
-            sent = await _call(bot, edit(FSInputFile(paths[0])))
-            return sent, 'upload', _elapsed(start)
+            return await _edit_video(bot, status, FSInputFile(paths[0]), caption, 'upload')
         finally:
             remove_files(paths)
+
+
+class _SourceUnavailable(RuntimeError):
+    """Only contains safe reason labels, never signed URLs or extractor stderr."""
+
+
+async def _try_sources(bot, status, original_url, primary_url, caption, attempt):
+    code = primary_url.rsplit('/', 1)[1]
+    primary = await primary_media(primary_url)
+    post = '/p/' in primary_url
+    if post and primary and primary.photo_urls and not primary.video_url:
+        return None
+    reason = 'primary_cover' if primary and primary.photo_urls else 'primary_unavailable'
+    failed_url = None
+    for provider in ('primary', 'reserve'):
+        source = primary if provider == 'primary' else await public_reels.get(code, refresh=attempt > 0)
+        if not source or not source.video_url or source.video_url == failed_url:
+            continue
+        try:
+            return await _attach(bot, status, source, caption, original_url)
+        except MediaTooLargeError:
+            raise
+        except (OSError, aiohttp.ClientError, ValueError) as exc:
+            failed_url = source.video_url
+            reason = f'{provider}_download_{type(exc).__name__}'
+    if attempt < len(_RETRY_DELAYS):
+        raise _SourceUnavailable(reason)
+    if post and failed_url is None:
+        return None
+    # Some public Reels expose separate audio/video streams rather than a usable MP4 URL.
+    async with _download_semaphore:
+        path = await _download_ytdlp_video(original_url, public=True, via_proxy=PROXY_ENABLED)
+        try:
+            return await _edit_video(bot, status, FSInputFile(path), caption, 'upload')
+        finally:
+            remove_files([path])
+
+
+async def _deliver_new(bot, status, original_url, primary_url, caption):
+    for attempt in range(len(_RETRY_DELAYS) + 1):
+        try:
+            return await _try_sources(bot, status, original_url, primary_url, caption, attempt)
+        except (OSError, aiohttp.ClientError, _SourceUnavailable) as exc:
+            if attempt == len(_RETRY_DELAYS):
+                raise
+            reason = str(exc) if isinstance(exc, _SourceUnavailable) else type(exc).__name__
+            bot_stats.record_error(f'Reel retry {attempt + 1}: {reason}')
+            logger.info('Retrying Reel %s in %ds (%s)', original_url, _RETRY_DELAYS[attempt], reason)
+            await asyncio.sleep(_RETRY_DELAYS[attempt])
 
 
 async def deliver_video(message: Message, bot: Bot, original_url: str, primary_url: str, footer: Text) -> None:
@@ -173,7 +242,6 @@ async def deliver_video(message: Message, bot: Bot, original_url: str, primary_u
 async def finish_video(status: Message, bot: Bot, original_url: str, primary_url: str, footer: Text, start: float) -> Message | None:
     code = primary_url.rsplit('/', 1)[1]
     caption = footer.as_caption_kwargs()
-    post = '/p/' in primary_url
     # Concurrent requests for one clip each get an immediate reply. Only the first uploads it.
     lock = _reel_locks.setdefault((bot.id, code), asyncio.Lock())
     try:
@@ -183,26 +251,17 @@ async def finish_video(status: Message, bot: Bot, original_url: str, primary_url
             if cached:
                 bot_stats.record_video_delivery('file_id', _elapsed(start), _elapsed(before))
                 return cached
-            source = await primary_media(primary_url)
-            if source is None or (not source.video_url and not post):
-                direct = await public_reels.get(code)
-                source = InstagramSource(video_url=direct, direct_connection=True) if direct else None
-            if not source or not source.video_url:
-                if post:
-                    await stop_animation()
-                    options = LinkPreviewOptions(url=primary_url, prefer_large_media=True, show_above_text=True, is_disabled=False)
-                    await _call(bot, status.edit_text(**footer.as_kwargs(), link_preview_options=options))
-                    bot_stats.record_instagram_preview(_elapsed(start))
-                    return
-                raise ValueError('Public Reel unavailable')
-            try:
-                sent, route, telegram_ms = await _attach(bot, status, source, caption, original_url)
-            except (aiohttp.ClientError, OSError):
-                direct = await public_reels.get(code)
-                if not direct or direct == source.video_url:
-                    raise
-                source = InstagramSource(video_url=direct, direct_connection=True)
-                sent, route, telegram_ms = await _attach(bot, status, source, caption, original_url)
+            result = await _deliver_new(bot, status, original_url, primary_url, caption)
+            if result is None:
+                await stop_animation()
+                options = LinkPreviewOptions(url=primary_url, prefer_large_media=True, show_above_text=True, is_disabled=False)
+                await _call(bot, status.edit_text(**footer.as_kwargs(), link_preview_options=options))
+                bot_stats.record_instagram_preview(_elapsed(start))
+                return
+            sent, route, telegram_ms = result
+            if sent is True:
+                bot_stats.record_video_delivery(route, _elapsed(start), telegram_ms)
+                return
             if not sent.video:
                 raise ValueError('Telegram returned no video')
             elapsed = _elapsed(start)
@@ -216,6 +275,7 @@ async def finish_video(status: Message, bot: Bot, original_url: str, primary_url
         error = 'Видео больше 50 МБ. Откройте его по исходной ссылке.'
     except (TimeoutError, OSError, ValueError, RuntimeError, aiohttp.ClientError, TelegramAPIError) as exc:
         error = 'Не удалось загрузить видео. Попробуйте ещё раз позже.'
-        logger.info('Native Reel failed: %s', type(exc).__name__)
+        logger.info('Native Reel failed for %s: %s', code, type(exc).__name__)
+        bot_stats.record_error(f'Reel failure: {type(exc).__name__}')
     bot_stats.record_error(error)
     await _call(bot, status.edit_text(error))

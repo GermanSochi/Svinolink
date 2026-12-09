@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
@@ -41,8 +41,10 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.primary = self.enterContext(patch.object(native, 'primary_media', new_callable=AsyncMock))
         self.primary.return_value = downloader.InstagramSource(video_url=MP4, size=1024, direct_connection=True)
         self.reserve = self.enterContext(patch.object(native.public_reels, 'get', new_callable=AsyncMock))
-        self.reserve.return_value = MP4
+        self.reserve.return_value = self.primary.return_value
         self.download = self.enterContext(patch.object(native, '_download_source', new_callable=AsyncMock))
+        self.page_download = self.enterContext(patch.object(native, '_download_ytdlp_video', new_callable=AsyncMock))
+        self.page_download.side_effect = RuntimeError('No public video')
         self.chat = Chat(id=-10, type='supergroup')
         self.dp = Dispatcher()
         self.dp.message.register(chat_handlers.handle_instagram_link, chat_handlers.IG_LINK_FILTER)
@@ -224,11 +226,11 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_primary_outage_and_recovery(self):
         self.primary.side_effect = [None, self.primary.return_value]
-        self.reserve.return_value = MP4 + '?backup'
+        self.reserve.return_value = downloader.InstagramSource(video_url=MP4 + '?backup', direct_connection=True)
         await self.post()
         await self.post(mid=22)
         self.assertEqual([m.media.media for m in self.methods if isinstance(m, EditMessageMedia)], [MP4 + '?backup', MP4])
-        self.reserve.assert_awaited_once_with('DgqDew5NQvK')
+        self.reserve.assert_awaited_once_with('DgqDew5NQvK', refresh=False)
 
     async def test_stale_file_id_is_evicted(self):
         self.store.get_cached_video.side_effect = [('expired', ''), None]
@@ -258,10 +260,70 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_reel_replaces_loading_text(self):
         self.primary.return_value = self.reserve.return_value = None
-        await self.post()
+        with patch.object(asyncio, 'sleep', new_callable=AsyncMock) as sleep:
+            await self.post()
+        self.assertEqual(sleep.await_args_list, [call(2), call(5)])
+        self.assertEqual(self.primary.await_count, 3)
+        self.page_download.assert_awaited_once()
         self.assertIsInstance(self.methods[-1], EditMessageText)
         self.assertEqual(self.methods[-1].message_id, 71)
         self.assertIn('Не удалось', self.methods[-1].text)
+
+    async def test_cover_then_transient_reserve_failure_recovers_large_reel(self):
+        self.primary.return_value = downloader.InstagramSource(photo_urls=('cover',))
+        self.reserve.side_effect = [None, downloader.InstagramSource(video_url=MP4, size=25_901_110)]
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / 'clip.mp4'
+            path.touch()
+            self.download.return_value = ([path], '')
+            with patch.object(asyncio, 'sleep', new_callable=AsyncMock) as sleep:
+                await self.post('https://www.instagram.com/reel/DgWDgjqOgp6/')
+            self.assertFalse(path.exists())
+        sleep.assert_awaited_once_with(2)
+        self.assertEqual(self.reserve.await_args_list, [
+            call('DgWDgjqOgp6', refresh=False), call('DgWDgjqOgp6', refresh=True)])
+        self.assertEqual([type(m) for m in self.methods], [SendMessage, EditMessageMedia])
+        self.assertIsInstance(self.methods[-1].media.media, FSInputFile)
+        self.assertEqual(self.stats.video_deliveries['upload']['count'], 1)
+
+    async def test_page_download_after_repeated_source_failures(self):
+        self.primary.return_value = self.reserve.return_value = None
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / 'merged.mp4'
+            path.touch()
+            self.page_download.side_effect = None
+            self.page_download.return_value = path
+            with patch.object(asyncio, 'sleep', new_callable=AsyncMock):
+                await self.post()
+            self.assertFalse(path.exists())
+        self.page_download.assert_awaited_once_with(REEL, public=True, via_proxy=native.PROXY_ENABLED)
+        self.assertEqual([type(m) for m in self.methods], [SendMessage, EditMessageMedia])
+
+    async def test_network_timeout_retries_the_same_edit(self):
+        uploaded = self.telegram(EditMessageMedia.model_construct())
+        self.send.side_effect = [self.telegram(None), TelegramNetworkError(EditMessageMedia.model_construct(), 'timeout'), uploaded]
+        with patch.object(asyncio, 'sleep', new_callable=AsyncMock):
+            await self.post()
+        self.assertEqual(self.methods[1], self.methods[2])
+        self.store.cache_video.assert_called_once()
+
+    async def test_applied_edit_after_lost_response_keeps_video(self):
+        edit = EditMessageMedia.model_construct()
+        self.send.side_effect = [self.telegram(None), TelegramNetworkError(edit, 'timeout'),
+                                 TelegramBadRequest(edit, 'message is not modified')]
+        with patch.object(asyncio, 'sleep', new_callable=AsyncMock):
+            await self.post()
+        self.assertEqual([type(m) for m in self.methods], [SendMessage, EditMessageMedia, EditMessageMedia])
+        self.assertEqual(self.stats.video_deliveries['url']['count'], 1)
+
+    async def test_oversize_skips_retries_and_download(self):
+        self.primary.return_value = downloader.InstagramSource(video_url=MP4, size=native.TELEGRAM_MAX_BYTES + 1)
+        with patch.object(asyncio, 'sleep', new_callable=AsyncMock) as sleep:
+            await self.post()
+        sleep.assert_not_awaited()
+        self.reserve.assert_not_awaited()
+        self.page_download.assert_not_awaited()
+        self.assertIn('50 МБ', self.methods[-1].text)
 
     async def test_durable_cache_avoids_fetch_after_redeploy(self):
         with patch.object(native, 'get_reel_file_id', AsyncMock(return_value='from-postgres')):

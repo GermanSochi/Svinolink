@@ -10,7 +10,8 @@ from urllib.parse import parse_qs, urlsplit
 import aiohttp
 from aiohttp import web
 
-from instagram_download import InstagramSource, _ytdlp_source
+from bot_stats import bot_stats
+from instagram_download import PROXY_ENABLED, InstagramSource, _ytdlp_source
 
 logger = logging.getLogger(__name__)
 CRAWLER = 'TelegramBot (like TwitterBot)'
@@ -59,12 +60,12 @@ async def primary_media(url: str) -> InstagramSource | None:
 
 class PublicReels:
     def __init__(self):
-        self.cache: OrderedDict[str, tuple[float, str | None]] = OrderedDict()
+        self.cache: OrderedDict[str, tuple[float, InstagramSource | None]] = OrderedDict()
         self.pending: dict[str, asyncio.Task] = {}
 
-    async def get(self, code: str) -> str | None:
+    async def get(self, code: str, *, refresh: bool = False) -> InstagramSource | None:
         cached = self.cache.get(code)
-        if cached and cached[0] > time.monotonic():
+        if not refresh and cached and cached[0] > time.monotonic():
             self.cache.move_to_end(code)
             return cached[1]
         if code not in self.pending:
@@ -73,28 +74,40 @@ class PublicReels:
             self.pending[code] = asyncio.create_task(self._load(code))
         return await asyncio.shield(self.pending[code])
 
-    async def _load(self, code: str) -> str | None:
+    async def _load(self, code: str) -> InstagramSource | None:
         try:
-            try:
-                source = await _ytdlp_source(f'https://www.instagram.com/reel/{code}/', public=True)
-                url = source.video_url if source and _cdn_url(source.video_url) else None
-            except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
-                logger.info('Public Reel lookup failed: %s', type(exc).__name__)
-                url = None
-            ttl = 300 if url else 5
-            if url:
-                expires = parse_qs(urlsplit(url).query).get('oe', [''])[0]
+            result, ttl = None, 5
+            failures = []
+            for via_proxy in ((False, True) if PROXY_ENABLED else (False,)):
                 try:
-                    ttl = min(ttl, int(expires, 16) - time.time() - 30)
+                    source = await _ytdlp_source(f'https://www.instagram.com/reel/{code}/', public=True,
+                                                 via_proxy=via_proxy)
+                except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+                    logger.info('Public Reel lookup failed for %s (proxy=%s): %s', code, via_proxy, type(exc).__name__)
+                    detail = str(exc).lower()
+                    reason = next((term for term in ('login', 'rate-limit', '429', 'timed out', 'format',
+                                                     'connection refused', 'unavailable') if term in detail), type(exc).__name__)
+                    failures.append(reason)
+                    continue
+                if not source or not _cdn_url(source.video_url):
+                    failures.append('no_public_mp4')
+                    continue
+                expires = parse_qs(urlsplit(source.video_url).query).get('oe', [''])[0]
+                try:
+                    lifetime = min(300, int(expires, 16) - time.time() - 30)
                 except ValueError:
-                    pass
-                if ttl <= 0:
-                    url, ttl = None, 5
-            self.cache[code] = (time.monotonic() + ttl, url)
+                    lifetime = 300
+                if lifetime > 0:
+                    result, ttl = source, lifetime
+                    break
+                failures.append('expired_url')
+            if not result:
+                bot_stats.record_error('Public Reel lookup (direct, then configured proxy): ' + ', '.join(failures))
+            self.cache[code] = (time.monotonic() + ttl, result)
             self.cache.move_to_end(code)
             if len(self.cache) > 256:
                 self.cache.popitem(last=False)
-            return url
+            return result
         finally:
             self.pending.pop(code, None)
 
@@ -108,5 +121,5 @@ async def serve_public_reel(request: web.Request) -> web.Response:
         return web.Response(status=503, text='Видео временно недоступно.',
                             headers={'Cache-Control': 'no-store', 'Retry-After': '5'})
     # Telegram and browsers fetch the MP4 directly, including range requests.
-    return web.Response(status=302, headers={'Location': media, 'Cache-Control': 'no-store',
+    return web.Response(status=302, headers={'Location': media.video_url, 'Cache-Control': 'no-store',
                                              'Referrer-Policy': 'no-referrer'})
