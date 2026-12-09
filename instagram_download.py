@@ -659,9 +659,9 @@ async def _download_via_private_api(url: str) -> tuple[list[Path], str] | None:
 
 
 async def _run_ytdlp(url: str, work: str, options: list[str], timeout: int, *,
-                     public: bool = False, via_proxy: bool = False) -> bytes:
-    cmd = ["yt-dlp", "--ignore-config", "--no-cache-dir", "--no-playlist",
-           "--playlist-items", "1", "--no-progress", "--no-warnings",
+                     public: bool = False, via_proxy: bool = False, playlist_items: str = "1") -> bytes:
+    cmd = ["yt-dlp", "--ignore-config", "--no-cache-dir", "--yes-playlist" if playlist_items != "1" else "--no-playlist",
+           "--playlist-items", playlist_items, "--no-progress", "--no-warnings",
            "--socket-timeout", "10", "--retries", "1", *options]
     if public:
         cmd.extend(["--proxy", PROXY_URL if via_proxy and PROXY_ENABLED else ""])
@@ -706,6 +706,12 @@ async def _ytdlp_source(url: str, *, public: bool, via_proxy: bool = False) -> I
         or info.get("vcodec") == "none"
         or info.get("requested_formats")
     ):
+        if public:
+            from bot_stats import bot_stats
+            from yt_dlp.version import __version__
+            bot_stats.record_error(f"Public format ({__version__}): protocol={info.get('protocol')}, "
+                                   f"ext={info.get('ext')}, audio={info.get('acodec') != 'none'}, "
+                                   f"video={info.get('vcodec') != 'none'}, selected={bool(direct)}")
         return None
     return InstagramSource(video_url=direct, size=info.get("filesize"), caption=info.get("description") or "",
                            direct_connection=public and not via_proxy)
@@ -738,13 +744,15 @@ async def resolve_instagram_source(url: str) -> InstagramSource | None:
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def _download_ytdlp_video(url: str, *, public: bool = False, via_proxy: bool = False) -> Path:
+async def _download_ytdlp_video(url: str, *, public: bool = False, via_proxy: bool = False,
+                                playlist_items: str = "1") -> Path:
     """Скачивает MP4, объединяя раздельные видео- и аудиодорожки при необходимости."""
     with tempfile.TemporaryDirectory(dir=_downloads_dir()) as work:
         options = ["--max-filesize", str(TELEGRAM_MAX_BYTES),
                    "-f", "b[ext=mp4]/bv[ext=mp4]+ba[ext=m4a]/bv[ext=mp4]",
                    "--merge-output-format", "mp4", "-o", str(Path(work) / "media.%(ext)s")]
-        await _run_ytdlp(url, work, options, timeout=45, public=public, via_proxy=via_proxy)
+        await _run_ytdlp(url, work, options, timeout=45, public=public, via_proxy=via_proxy,
+                         playlist_items=playlist_items)
         media = Path(work) / "media.mp4"
         if not media.is_file() or media.stat().st_size < 1024:
             raise RuntimeError("yt-dlp не вернул видеофайл")

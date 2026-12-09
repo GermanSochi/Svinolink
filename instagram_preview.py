@@ -22,7 +22,7 @@ def _cdn_url(url: str) -> bool:
     try:
         parts = urlsplit(url)
         host = parts.hostname or ''
-        return (parts.scheme == 'https' and parts.netloc == host
+        return (parts.scheme == 'https' and parts.netloc.lower() in (host, host + ':443')
                 and host.endswith(('.cdninstagram.com', '.fbcdn.net')))
     except ValueError:
         return False
@@ -90,7 +90,11 @@ class PublicReels:
                     failures.append(reason)
                     continue
                 if not source or not _cdn_url(source.video_url):
-                    failures.append('no_public_mp4')
+                    if source:
+                        suffix = '.'.join((urlsplit(source.video_url).hostname or '').split('.')[-2:])
+                        failures.append('unsupported_media_host:' + suffix)
+                    else:
+                        failures.append('no_public_mp4')
                     continue
                 expires = parse_qs(urlsplit(source.video_url).query).get('oe', [''])[0]
                 try:
