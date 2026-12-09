@@ -4,13 +4,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import OrderedDict
+from contextlib import asynccontextmanager
 from weakref import WeakValueDictionary
 
 import aiohttp
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramEntityTooLarge, TelegramRetryAfter
 from aiogram.types import FSInputFile, InputMediaVideo, LinkPreviewOptions, Message
-from aiogram.utils.formatting import Text
+from aiogram.utils.formatting import Code, Text
 
 from bot_stats import bot_stats
 from chat_memory import forget_reel_file_id, get_reel_file_id, save_reel_file_id
@@ -23,6 +25,70 @@ from instagram_preview import primary_media, public_reels
 logger = logging.getLogger(__name__)
 URL_MAX_BYTES = 20 * 1024 * 1024
 _reel_locks: WeakValueDictionary = WeakValueDictionary()
+_FIRST_FRAME_DELAY = 2.0
+_FRAME_INTERVAL = 4.0
+_PIG_FRAMES = (
+    '[^(oo)^      @]',
+    '[  ^(oo)^    @]',
+    '[    ^(oo)^  @]',
+    '[      ^(oo)^*]',
+    '[    ^(oo)^   ]',
+    '[  ^(oo)^     ]',
+)
+# Concurrent clips share a frame budget. Keep retry deadlines across successive requests too.
+_next_frame_at: OrderedDict[tuple[int, int], float] = OrderedDict()
+
+
+def _loading_text(primary_url: str, step: int) -> Text:
+    label = 'Загружаю публикацию…' if '/p/' in primary_url else 'Загружаю видео…'
+    return Text(label, '\n', Code(_PIG_FRAMES[step]))
+
+
+async def _animate(bot: Bot, status: Message, primary_url: str, done: asyncio.Event) -> None:
+    chat = (bot.id, status.chat.id)
+    step = 0
+    delay = _FIRST_FRAME_DELAY
+    while not done.is_set():
+        try:
+            await asyncio.wait_for(done.wait(), timeout=delay)
+            return
+        except TimeoutError:
+            pass
+        now = time.monotonic()
+        allowed_at = _next_frame_at.get(chat, 0.0)
+        if allowed_at > now:
+            delay = allowed_at - now
+            continue
+        _next_frame_at[chat] = now + _FRAME_INTERVAL
+        _next_frame_at.move_to_end(chat)
+        if len(_next_frame_at) > 256:
+            _next_frame_at.popitem(last=False)
+        step = (step + 1) % len(_PIG_FRAMES)
+        try:
+            await bot(status.edit_text(**_loading_text(primary_url, step).as_kwargs()), request_timeout=2)
+        except TelegramRetryAfter as exc:
+            if chat in _next_frame_at:
+                _next_frame_at[chat] = max(_next_frame_at[chat], time.monotonic() + exc.retry_after + 1)
+            return
+        except (TelegramAPIError, OSError, TimeoutError):
+            return
+        delay = _FRAME_INTERVAL
+
+
+@asynccontextmanager
+async def _loading_animation(bot: Bot, status: Message, primary_url: str):
+    done = asyncio.Event()
+    task = asyncio.create_task(_animate(bot, status, primary_url, done))
+
+    async def stop():
+        # Drain an in-flight text edit before replacing the loader with a photo preview or error.
+        done.set()
+        await task
+
+    try:
+        yield stop
+    finally:
+        await stop()
 
 
 def _elapsed(start: float) -> int:
@@ -99,8 +165,7 @@ async def deliver_video(message: Message, bot: Bot, original_url: str, primary_u
         bot_stats.record_video_delivery('file_id', elapsed, elapsed)
         return
 
-    post = '/p/' in primary_url
-    status = await _call(bot, message.reply('Загружаю публикацию…' if post else 'Загружаю видео…'))
+    status = await _call(bot, message.reply(**_loading_text(primary_url, 0).as_kwargs()))
     bot_stats.record_video_ack(_elapsed(start))
     await finish_video(status, bot, original_url, primary_url, footer, start)
 
@@ -112,7 +177,7 @@ async def finish_video(status: Message, bot: Bot, original_url: str, primary_url
     # Concurrent requests for one clip each get an immediate reply. Only the first uploads it.
     lock = _reel_locks.setdefault((bot.id, code), asyncio.Lock())
     try:
-        async with asyncio.timeout(150), lock:
+        async with _loading_animation(bot, status, primary_url) as stop_animation, asyncio.timeout(150), lock:
             before = time.monotonic()
             cached = await _cached(bot, status, code, caption, edit=True)
             if cached:
@@ -124,6 +189,7 @@ async def finish_video(status: Message, bot: Bot, original_url: str, primary_url
                 source = InstagramSource(video_url=direct, direct_connection=True) if direct else None
             if not source or not source.video_url:
                 if post:
+                    await stop_animation()
                     options = LinkPreviewOptions(url=primary_url, prefer_large_media=True, show_above_text=True, is_disabled=False)
                     await _call(bot, status.edit_text(**footer.as_kwargs(), link_preview_options=options))
                     bot_stats.record_instagram_preview(_elapsed(start))
@@ -141,6 +207,7 @@ async def finish_video(status: Message, bot: Bot, original_url: str, primary_url
                 raise ValueError('Telegram returned no video')
             elapsed = _elapsed(start)
             bot_stats.record_video_delivery(route, elapsed, telegram_ms)
+            await stop_animation()
             await asyncio.to_thread(store.cache_video, bot.id, code, sent.video.file_id, '')
             await save_reel_file_id(bot.id, code, sent.video.file_id)
             logger.info('Native Reel delivered via %s in %d ms', route, elapsed)

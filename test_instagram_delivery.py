@@ -33,6 +33,7 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(settings, 'instagram_paused', False))
         self.enterContext(patch.object(chat_handlers, 'store'))
         self.enterContext(patch.object(chat_handlers, '_ig_handled', {}))
+        self.enterContext(patch.dict(native._next_frame_at, clear=True))
         self.store = self.enterContext(patch.object(native, 'store'))
         self.store.get_cached_video.return_value = None
         self.stats = self.enterContext(patch('bot_stats.bot_stats', new=BotStats()))
@@ -64,7 +65,9 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_placeholder_is_acknowledged_before_lookup_then_edited_in_place(self):
         async def lookup(url):
             self.assertEqual(len(self.methods), 1)
-            self.assertEqual(self.methods[0].text, 'Загружаю видео…')
+            self.assertEqual(self.methods[0].text, 'Загружаю видео…\n[^(oo)^      @]')
+            entity, = self.methods[0].entities
+            self.assertEqual((entity.type, entity.extract_from(self.methods[0].text)), ('code', native._PIG_FRAMES[0]))
             self.assertIsNotNone(self.stats.last_ig_ack_ms)
             return downloader.InstagramSource(video_url=MP4, direct_connection=True)
         self.primary.side_effect = lookup
@@ -83,6 +86,107 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.store.cache_video.assert_called_once_with(self.bot.id, 'DgqDew5NQvK', 'cached', '')
         self.reserve.assert_not_awaited()
         self.download.assert_not_awaited()
+
+    async def test_pig_animates_in_place_during_a_slow_media_edit(self):
+        transferring = asyncio.Event()
+        loop_complete = asyncio.Event()
+        frames = []
+
+        async def telegram(method, **kwargs):
+            if isinstance(method, EditMessageMedia):
+                transferring.set()
+                await asyncio.wait_for(loop_complete.wait(), 2)
+            elif isinstance(method, EditMessageText) and transferring.is_set():
+                self.assertEqual((method.chat_id, method.message_id), (-10, 71))
+                frames.append(method.text.splitlines()[1])
+                if len(frames) == len(native._PIG_FRAMES) + 1:
+                    loop_complete.set()
+            return self.telegram(method)
+
+        self.send.side_effect = telegram
+        with patch.object(native, '_FIRST_FRAME_DELAY', 0.001), patch.object(native, '_FRAME_INTERVAL', 0.002):
+            await self.post()
+        self.assertEqual(set(frames), set(native._PIG_FRAMES))
+        self.assertEqual(frames[0], frames[-1])
+        self.assertEqual(sum(isinstance(m, SendMessage) for m in self.methods), 1)
+        self.assertEqual(self.stats.video_deliveries['url']['count'], 1)
+
+    async def test_animation_flood_wait_does_not_hold_up_video(self):
+        limited = asyncio.Event()
+
+        async def lookup(url):
+            await asyncio.wait_for(limited.wait(), 2)
+            return downloader.InstagramSource(video_url=MP4, direct_connection=True)
+
+        async def telegram(method, **kwargs):
+            if isinstance(method, EditMessageText):
+                limited.set()
+                raise TelegramRetryAfter(method, 'retry later', 60)
+            return self.telegram(method)
+
+        self.primary.side_effect = lookup
+        self.send.side_effect = telegram
+        with patch.object(native, '_FIRST_FRAME_DELAY', 0.001):
+            await asyncio.wait_for(self.post(), 2)
+        self.assertEqual([type(m) for m in self.methods], [SendMessage, EditMessageText, EditMessageMedia])
+
+    async def test_photo_preview_waits_for_in_flight_frame(self):
+        frame_started = asyncio.Event()
+        photo_found = asyncio.Event()
+        finish_frame = asyncio.Event()
+        applied = []
+
+        async def lookup(url):
+            await frame_started.wait()
+            photo_found.set()
+            return downloader.InstagramSource(photo_urls=('photo',))
+
+        async def telegram(method, **kwargs):
+            if isinstance(method, EditMessageText):
+                if method.text.startswith('Загружаю'):
+                    frame_started.set()
+                    await finish_frame.wait()
+                    applied.append('frame')
+                else:
+                    applied.append('photo')
+            return self.telegram(method)
+
+        self.primary.side_effect = lookup
+        self.send.side_effect = telegram
+        with patch.object(native, '_FIRST_FRAME_DELAY', 0.001):
+            post = asyncio.create_task(self.post(POST))
+            try:
+                await asyncio.wait_for(photo_found.wait(), 2)
+                self.assertEqual(applied, [])
+            finally:
+                finish_frame.set()
+                await asyncio.wait_for(post, 2)
+        self.assertEqual(applied, ['frame', 'photo'])
+
+    async def test_concurrent_reels_share_a_chat_frame_interval(self):
+        release = asyncio.Event()
+        frame_started = asyncio.Event()
+
+        async def lookup(url):
+            await release.wait()
+            return downloader.InstagramSource(video_url=MP4, direct_connection=True)
+
+        async def telegram(method, **kwargs):
+            if isinstance(method, EditMessageText):
+                frame_started.set()
+            return self.telegram(method)
+
+        self.primary.side_effect = lookup
+        self.send.side_effect = telegram
+        with patch.object(native, '_FIRST_FRAME_DELAY', 0.001), patch.object(native, '_FRAME_INTERVAL', 60):
+            posts = asyncio.gather(self.post(), self.post(REEL + '2', mid=22))
+            try:
+                await asyncio.wait_for(frame_started.wait(), 2)
+            finally:
+                release.set()
+                await asyncio.wait_for(posts, 2)
+        self.assertEqual(sum(isinstance(m, EditMessageText) for m in self.methods), 1)
+        self.assertEqual(sum(isinstance(m, EditMessageMedia) for m in self.methods), 2)
 
     async def test_repeat_uses_one_native_send_and_current_caption(self):
         self.store.get_cached_video.return_value = ('cached', 'old Instagram description')
