@@ -17,7 +17,8 @@ from chat_memory import check_connection, fetch_audit_rows, init_chat_memory, is
 from chat_style import daily_style_loop
 from config import settings
 from instagram_download import init_instagram_downloader, cookie_health_loop
-from instagram_preview import REEL_ROUTE, serve_public_reel
+from instagram_preview import REEL_ROUTE
+import preview_smoke
 from game_init import init_game_db
 from webapp_server import STATIC, register_miniapp_routes
 
@@ -68,6 +69,7 @@ def build_app(bot: Bot, dp: Dispatcher, *, webhook: bool) -> web.Application:
             "status": "ok",
             "bot": "svinolink",
             "version": settings.app_version,
+            "preview_comparison": preview_smoke.results,
             "svin_hourly_limit": HOURLY_LIMIT,
             "miniapp_manual_input": "manualChatId" in miniapp_html,
             "miniapp": "on" if settings.miniapp_url else "off",
@@ -124,7 +126,7 @@ def build_app(bot: Bot, dp: Dispatcher, *, webhook: bool) -> web.Application:
 
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
-    app.router.add_get(REEL_ROUTE, serve_public_reel)
+    app.router.add_get(REEL_ROUTE, preview_smoke.observe_reel)
     app.router.add_get("/health/db", health_db)
     app.router.add_get("/health/db/audit", health_db_audit)
     register_miniapp_routes(app)
@@ -140,6 +142,8 @@ def build_app(bot: Bot, dp: Dispatcher, *, webhook: bool) -> web.Application:
             with suppress(Exception):
                 await init_game_db()
             hooked = await apply_webhook(bot)
+            app["comparison_task"] = asyncio.create_task(preview_smoke.compare(bot))
+            app["comparison_task"].add_done_callback(partial(_task_error_logger, "preview_comparison"))
             await configure_bot(bot)
             app["style_task"] = asyncio.create_task(daily_style_loop())
             app["keepalive_task"] = asyncio.create_task(_self_ping_loop(settings.port))
@@ -151,7 +155,7 @@ def build_app(bot: Bot, dp: Dispatcher, *, webhook: bool) -> web.Application:
                         route, settings.miniapp_url or "off", SELF_PING_INTERVAL)
 
         async def on_shutdown(app: web.Application) -> None:
-            for key in ("style_task", "keepalive_task", "cookie_health_task"):
+            for key in ("style_task", "keepalive_task", "cookie_health_task", "comparison_task"):
                 task = app.get(key)
                 if task:
                     task.cancel()
