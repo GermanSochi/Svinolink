@@ -71,7 +71,9 @@ async def _attach(bot, status, source, caption, original_url):
         raise MediaTooLargeError()
     if source.size is None or source.size <= URL_MAX_BYTES:
         try:
-            return await _call(bot, edit(source.video_url)), 'url'
+            start = time.monotonic()
+            sent = await _call(bot, edit(source.video_url))
+            return sent, 'url', _elapsed(start)
         except TelegramEntityTooLarge:
             pass
         except TelegramBadRequest as exc:
@@ -80,7 +82,9 @@ async def _attach(bot, status, source, caption, original_url):
     async with _download_semaphore:
         paths, _ = await _download_source(source, original_url)
         try:
-            return await _call(bot, edit(FSInputFile(paths[0]))), 'upload'
+            start = time.monotonic()
+            sent = await _call(bot, edit(FSInputFile(paths[0])))
+            return sent, 'upload', _elapsed(start)
         finally:
             remove_files(paths)
 
@@ -101,7 +105,7 @@ async def deliver_video(message: Message, bot: Bot, original_url: str, primary_u
     await finish_video(status, bot, original_url, primary_url, footer, start)
 
 
-async def finish_video(status: Message, bot: Bot, original_url: str, primary_url: str, footer: Text, start: float) -> None:
+async def finish_video(status: Message, bot: Bot, original_url: str, primary_url: str, footer: Text, start: float) -> Message | None:
     code = primary_url.rsplit('/', 1)[1]
     caption = footer.as_caption_kwargs()
     post = '/p/' in primary_url
@@ -110,9 +114,10 @@ async def finish_video(status: Message, bot: Bot, original_url: str, primary_url
     try:
         async with asyncio.timeout(150), lock:
             before = time.monotonic()
-            if await _cached(bot, status, code, caption, edit=True):
+            cached = await _cached(bot, status, code, caption, edit=True)
+            if cached:
                 bot_stats.record_video_delivery('file_id', _elapsed(start), _elapsed(before))
-                return
+                return cached
             source = await primary_media(primary_url)
             if source is None or (not source.video_url and not post):
                 direct = await public_reels.get(code)
@@ -124,23 +129,22 @@ async def finish_video(status: Message, bot: Bot, original_url: str, primary_url
                     bot_stats.record_instagram_preview(_elapsed(start))
                     return
                 raise ValueError('Public Reel unavailable')
-            before = time.monotonic()
             try:
-                sent, route = await _attach(bot, status, source, caption, original_url)
+                sent, route, telegram_ms = await _attach(bot, status, source, caption, original_url)
             except (aiohttp.ClientError, OSError):
                 direct = await public_reels.get(code)
                 if not direct or direct == source.video_url:
                     raise
                 source = InstagramSource(video_url=direct, direct_connection=True)
-                sent, route = await _attach(bot, status, source, caption, original_url)
+                sent, route, telegram_ms = await _attach(bot, status, source, caption, original_url)
             if not sent.video:
                 raise ValueError('Telegram returned no video')
             elapsed = _elapsed(start)
-            bot_stats.record_video_delivery(route, elapsed, _elapsed(before))
+            bot_stats.record_video_delivery(route, elapsed, telegram_ms)
             await asyncio.to_thread(store.cache_video, bot.id, code, sent.video.file_id, '')
             await save_reel_file_id(bot.id, code, sent.video.file_id)
             logger.info('Native Reel delivered via %s in %d ms', route, elapsed)
-            return
+            return sent
     except MediaTooLargeError:
         error = 'Видео больше 50 МБ. Откройте его по исходной ссылке.'
     except (TimeoutError, OSError, ValueError, RuntimeError, aiohttp.ClientError, TelegramAPIError) as exc:
