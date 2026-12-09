@@ -48,11 +48,12 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         method = self.send.await_args.args[0]
         self.assertIsInstance(method, SendMessage)
         preview = "https://kkinstagram.com/reel/DgqDew5NQvK"
-        self.assertEqual(method.text, "Донат свину\nДима Очень Красивый")
+        self.assertEqual(method.text, "Донат свину\n\n──────────\n\nДима Очень Красивый")
         self.assertEqual(
             {(e.type, e.extract_from(method.text), e.url) for e in method.entities},
             {("text_link", "Донат свину", "https://clck.ru/3UaRGo"),
-             ("bold", "Дима Очень Красивый", None), ("italic", "Дима Очень Красивый", None)},
+             ("blockquote", "Дима Очень Красивый", None), ("bold", "Дима Очень Красивый", None),
+             ("italic", "Дима Очень Красивый", None)},
         )
         self.assertEqual(method.reply_parameters.message_id, 21)
         self.assertIsNone(method.reply_markup)

@@ -11,7 +11,7 @@ from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import BaseFilter, StateFilter
 from aiogram.types import CallbackQuery, LinkPreviewOptions, Message
-from aiogram.utils.formatting import Bold, Italic, Text, TextLink, as_list
+from aiogram.utils.formatting import BlockQuote, Bold, Italic, Text, TextLink, as_list
 
 import ai_quota
 from config import settings
@@ -238,8 +238,8 @@ async def _reply_with_preview(message: Message, options: LinkPreviewOptions) -> 
     if options.is_disabled:
         lines.insert(0, Text("Превью недоступно."))
     if datetime.date.today() <= _AD_UNTIL:
-        lines.append(Bold(Italic(_AD_TEXT)))
-    content = as_list(*lines).as_kwargs()
+        lines.extend([Text("──────────"), BlockQuote(Bold(Italic(_AD_TEXT)))])
+    content = as_list(*lines, sep="\n\n").as_kwargs()
     for attempt in range(3):
         try:
             await message.reply(**content, link_preview_options=options)
