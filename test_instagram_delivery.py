@@ -127,7 +127,7 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         path = self.video()
         with patch.object(downloader, "download_instagram_video", return_value=([path], "caption")) as upload:
             await self.process(self.msg, self.bot, POST)
-        upload.assert_awaited_once_with(POST, source=self.resolve.return_value)
+        upload.assert_awaited_once_with(POST, source=self.resolve.return_value, source_lookup_done=True)
         videos = [c.kwargs["video"] for c in self.msg.answer_video.await_args_list]
         self.assertEqual(videos[:2], ["old", "https://cdn.example/clip.mp4"])
         self.assertEqual(videos[2].path, path)
@@ -159,7 +159,7 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         photo.write_bytes(b"fixture")
         with patch.object(downloader, "download_instagram_video", return_value=([photo], "")) as download:
             await self.process(self.msg, self.bot, POST)
-        download.assert_awaited_once_with(POST, source=self.resolve.return_value)
+        download.assert_awaited_once_with(POST, source=self.resolve.return_value, source_lookup_done=True)
         self.msg.answer_video.assert_not_awaited()
         self.msg.answer_photo.assert_awaited_once()
         self.assertIsNone(self.store.get_cached_video(42, instagram_media_key(POST)))
@@ -176,3 +176,79 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(instagram_preview_url("https://www.instagram.com/stories/demo/1234/"))
         self.assertIsNone(instagram_preview_url("https://www.instagram.com/share/reel/ShareToken/"))
         self.assertIsNone(extract_instagram_url("https://kkinstagram.com/reel/Test_Code"))
+
+    async def test_slow_download_upgrades_the_preview_and_caches_native_video(self):
+        import chat_handlers
+
+        shown = asyncio.Event()
+        preview = SimpleNamespace(edit_media=AsyncMock(return_value=self.sent))
+
+        async def show(*args, **kwargs):
+            shown.set()
+            return preview
+
+        async def download(*args, **kwargs):
+            await asyncio.wait_for(shown.wait(), 1)
+            return [self.video()], ""
+
+        self.msg.reply.side_effect = show
+        with patch.object(chat_handlers, "IG_PREVIEW_DELAY", 0.01), patch.object(
+            downloader, "download_instagram_video", side_effect=download,
+        ):
+            await self.process(self.msg, self.bot, REEL)
+        self.msg.reply.assert_awaited_once()
+        self.msg.answer_video.assert_not_awaited()
+        preview.edit_media.assert_awaited_once()
+        self.assertEqual(self.store.get_cached_video(42, instagram_media_key(REEL)), ("telegram-id", ""))
+        await self.process(self.msg, self.bot, REEL)
+        self.assertEqual(self.msg.answer_video.await_args.kwargs["video"], "telegram-id")
+
+    async def test_timeout_keeps_the_early_preview_without_a_second_reply(self):
+        import chat_handlers
+
+        shown = asyncio.Event()
+
+        async def show(*args, **kwargs):
+            shown.set()
+            return SimpleNamespace()
+
+        async def slow_lookup(*args):
+            await asyncio.wait_for(shown.wait(), 1)
+
+        self.msg.reply.side_effect = show
+        self.resolve.side_effect = slow_lookup
+        with patch.object(chat_handlers, "IG_PREVIEW_DELAY", 0.01), patch.object(
+            downloader, "download_instagram_video", side_effect=asyncio.TimeoutError,
+        ):
+            await self.process(self.msg, self.bot, REEL)
+        self.msg.reply.assert_awaited_once()
+        self.msg.answer_video.assert_not_awaited()
+        self.assertIsNone(self.store.get_cached_video(42, instagram_media_key(REEL)))
+
+
+class InstagramSourceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_public_lookup_finishes_while_private_lookup_is_stalled(self):
+        private_started = asyncio.Event()
+        private_stopped = asyncio.Event()
+        source = downloader.InstagramSource(video_url="https://cdn.example/clip.mp4", direct_connection=True)
+
+        async def private(url):
+            private_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                private_stopped.set()
+
+        async def public(url, *, public):
+            self.assertTrue(public)
+            await private_started.wait()
+            return source
+
+        with (
+            patch.object(type(settings), "instagram_has_credentials", return_value=True),
+            patch.object(downloader, "_private_source", side_effect=private),
+            patch.object(downloader, "_ytdlp_source", side_effect=public),
+        ):
+            result = await asyncio.wait_for(downloader.resolve_instagram_source(REEL), 1)
+        self.assertEqual(result, source)
+        self.assertTrue(private_stopped.is_set())

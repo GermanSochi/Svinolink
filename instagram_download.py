@@ -63,10 +63,10 @@ def _aiohttp_proxy_url(url: str) -> tuple[str, dict]:
 
 
 @asynccontextmanager
-async def _aiohttp_session() -> AsyncIterator[aiohttp.ClientSession]:
+async def _aiohttp_session(*, direct: bool = False) -> AsyncIterator[aiohttp.ClientSession]:
     timeout = aiohttp.ClientTimeout(total=INSTAGRAM_REQUEST_TIMEOUT)
     connector = None
-    if PROXY_ENABLED:
+    if PROXY_ENABLED and not direct:
         proxy_url, proxy_kw = _aiohttp_proxy_url(PROXY_URL)
         connector = aiohttp_socks.ProxyConnector.from_url(proxy_url, **proxy_kw)
     session = aiohttp.ClientSession(
@@ -546,6 +546,7 @@ class InstagramSource:
     photo_urls: tuple[str, ...] = ()
     caption: str = ""
     size: int | None = None
+    direct_connection: bool = False
 
 
 async def _private_source(url: str) -> InstagramSource | None:
@@ -612,7 +613,7 @@ async def _download_source(source: InstagramSource, post_url: str) -> tuple[list
     urls = (source.video_url,) if source.video_url else source.photo_urls
     paths: list[Path] = []
     try:
-        async with _aiohttp_session() as session:
+        async with _aiohttp_session(direct=source.direct_connection) as session:
             for url in urls:
                 dest = _dest_path() if source.video_url else _dest_path_image()
                 try:
@@ -657,14 +658,16 @@ async def _download_via_private_api(url: str) -> tuple[list[Path], str] | None:
         return None
 
 
-async def _run_ytdlp(url: str, work: str, options: list[str], timeout: int) -> bytes:
+async def _run_ytdlp(url: str, work: str, options: list[str], timeout: int, *, public: bool = False) -> bytes:
     cmd = ["yt-dlp", "--ignore-config", "--no-cache-dir", "--no-playlist",
            "--playlist-items", "1", "--no-progress", "--no-warnings",
            "--socket-timeout", "10", "--retries", "1", *options]
-    if PROXY_ENABLED:
+    if public:
+        cmd.extend(["--proxy", ""])
+    elif PROXY_ENABLED:
         cmd.extend(["--proxy", PROXY_URL])
     cookies = _cookies_file()
-    if cookies.is_file():
+    if not public and cookies.is_file():
         # yt-dlp saves its cookie jar on exit. Give each job a private copy.
         job_cookies = Path(work) / "cookies.txt"
         shutil.copyfile(cookies, job_cookies)
@@ -686,15 +689,10 @@ async def _run_ytdlp(url: str, work: str, options: list[str], timeout: int) -> b
     return stdout
 
 
-async def resolve_instagram_source(url: str) -> InstagramSource | None:
-    """Resolve a single playable MP4, or keep authenticated photo metadata for upload."""
-    if settings.instagram_has_credentials() and "/share/" not in url:
-        source = await _private_source(url)
-        if source is not None:
-            return source
+async def _ytdlp_source(url: str, *, public: bool) -> InstagramSource | None:
     with tempfile.TemporaryDirectory() as work:
         options = ["--dump-single-json", "-f", "b[ext=mp4][protocol=https]"]
-        raw = await _run_ytdlp(url, work, options, timeout=12)
+        raw = await _run_ytdlp(url, work, options, timeout=12, public=public)
     info = json.loads(raw)
     if "entries" in info:
         info = next((entry for entry in info["entries"] if entry), {})
@@ -708,7 +706,35 @@ async def resolve_instagram_source(url: str) -> InstagramSource | None:
         or info.get("requested_formats")
     ):
         return None
-    return InstagramSource(video_url=direct, size=info.get("filesize"), caption=info.get("description") or "")
+    return InstagramSource(video_url=direct, size=info.get("filesize"), caption=info.get("description") or "",
+                           direct_connection=public)
+
+
+async def resolve_instagram_source(url: str) -> InstagramSource | None:
+    """Keep anonymous public lookup independent of the authenticated proxy route."""
+    has_credentials = settings.instagram_has_credentials()
+    if "/stories/" in url or "/s/" in url:
+        return await _private_source(url) if has_credentials else None
+    lookups = [_ytdlp_source(url, public=True)]
+    if has_credentials and "/share/" not in url:
+        lookups.append(asyncio.wait_for(_private_source(url), timeout=12))
+    elif PROXY_ENABLED:
+        lookups.append(_ytdlp_source(url, public=False))
+    tasks = [asyncio.create_task(lookup) for lookup in lookups]
+    try:
+        for result in asyncio.as_completed(tasks):
+            try:
+                source = await result
+            except Exception as exc:
+                logger.info("Instagram source lookup failed: %s", type(exc).__name__)
+                continue
+            if source is not None:
+                return source
+        return None
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def _download_ytdlp_video(url: str) -> Path:
@@ -913,7 +939,7 @@ async def _download_photo_via_instagrapi(url: str) -> tuple[list[Path], str] | N
 
 
 async def download_instagram_video(
-    url: str, *, source: InstagramSource | None = None,
+    url: str, *, source: InstagramSource | None = None, source_lookup_done: bool = False,
 ) -> tuple[list[Path], str]:
     from bot_stats import DownloadStat, bot_stats
 
@@ -936,7 +962,8 @@ async def download_instagram_video(
                 raise
             except Exception as exc:
                 logger.info("Resolved media unavailable; refreshing from Instagram: %s", type(exc).__name__)
-        if result is None and has_credentials:
+        if result is None and has_credentials and (source is not None or not source_lookup_done):
+            method = "private-api"
             result = await _download_via_private_api(clean)
         if result is None:
             method = "yt-dlp"
