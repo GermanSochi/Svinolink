@@ -143,10 +143,7 @@ class Settings(BaseSettings):
     def is_render(self) -> bool:
         return os.getenv("RENDER", "").lower() in {"true", "1", "yes"}
 
-    def instagram_is_active(self) -> bool:
-        """Скачивание IG включено только без паузы и с cookies/сессией/логином."""
-        if self.instagram_paused:
-            return False
+    def instagram_has_credentials(self) -> bool:
         if self.instagram_cookies_file.is_file():
             return True
         if os.environ.get("INSTAGRAM_COOKIES_JSON", "").strip():

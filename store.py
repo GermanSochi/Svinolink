@@ -69,8 +69,49 @@ class TriggerStore:
                 )
                 """
             )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS instagram_video_cache (
+                    bot_id INTEGER NOT NULL,
+                    media_key TEXT NOT NULL,
+                    file_id TEXT NOT NULL,
+                    caption TEXT NOT NULL,
+                    PRIMARY KEY (bot_id, media_key)
+                )"""
+            )
             self._ensure_chat_columns(conn)
         self._sync_chats_from_disk()
+
+    def get_cached_video(self, bot_id: int, key: str) -> tuple[str, str] | None:
+        try:
+            with sqlite3.connect(self._db) as conn:
+                return conn.execute(
+                    "SELECT file_id, caption FROM instagram_video_cache WHERE bot_id=? AND media_key=?",
+                    (bot_id, key),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            logger.warning("Video cache read failed: %s", exc)
+            return None
+
+    def cache_video(self, bot_id: int, key: str, file_id: str, caption: str) -> None:
+        try:
+            with sqlite3.connect(self._db) as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO instagram_video_cache (bot_id, media_key, file_id, caption) "
+                    "VALUES (?, ?, ?, ?)",
+                    (bot_id, key, file_id, caption),
+                )
+        except sqlite3.Error as exc:
+            logger.warning("Video cache write failed: %s", exc)
+
+    def discard_cached_video(self, bot_id: int, key: str, file_id: str) -> None:
+        try:
+            with sqlite3.connect(self._db) as conn:
+                conn.execute(
+                    "DELETE FROM instagram_video_cache WHERE bot_id=? AND media_key=? AND file_id=?",
+                    (bot_id, key, file_id),
+                )
+        except sqlite3.Error as exc:
+            logger.warning("Video cache invalidation failed: %s", exc)
 
     def _ensure_chat_columns(self, conn: sqlite3.Connection) -> None:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(known_chats)")}

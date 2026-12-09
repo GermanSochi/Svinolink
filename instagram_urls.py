@@ -1,64 +1,56 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import urlparse
+from urllib.parse import urlsplit, urlunsplit
 
-INSTAGRAM_URL_PATTERN = re.compile(
-    r"https?://(?:www\.)?instagram\.com(?:/[a-zA-Z0-9_./?=&%-]*)?",
+_INSTAGRAM_HOSTS = {"instagram.com", "www.instagram.com", "m.instagram.com"}
+_URL_IN_TEXT = re.compile(
+    r"https?://[^\s<>]+|(?<![\w./@-])(?:(?:www|m)\.)?instagram\.com\b(?:/[^\s<>]*)?",
     re.IGNORECASE,
 )
-_INSTAGRAM_LOOSE = re.compile(
-    r"(?:https?://)?(?:www\.)?instagram\.com(?:/[a-zA-Z0-9_./?=&%-]*)?",
-    re.IGNORECASE,
-)
-_MEDIA_PATH = re.compile(r"/(reel|reels|p|tv|stories|s)/", re.IGNORECASE)
+_POST = re.compile(r"/(?:(?!share/)[\w.]+/)?(reel|reels|tv|p)/([A-Za-z0-9_-]+)/?")
+_OTHER_MEDIA = re.compile(r"/(?:stories/[\w.]+/\d+|s/[\w%+=-]+|share/(?:(?:p|reels?)/)?[\w-]+)/?")
 
 
 def clean_instagram_url(url: str) -> str:
     raw = url.strip().strip("()[]<>.,!?:;\"'")
-    # Для Highlights (/s/) сохраняем query string (story_media_id нужен)
-    is_highlight = "/s/" in raw.lower()
-    if not is_highlight and "?" in raw:
-        raw = raw.split("?", 1)[0]
-    if "#" in raw:
-        raw = raw.split("#", 1)[0]
-    raw = raw.rstrip("/")
-
-    if not raw.lower().startswith("http"):
-        raw = "https://" + raw.lstrip("/")
-
-    parsed = urlparse(raw)
-    host = (parsed.netloc or "www.instagram.com").lower()
-    if host in {"instagram.com", "www.instagram.com", "m.instagram.com"}:
-        host = "www.instagram.com"
-    elif not host.endswith("instagram.com"):
-        host = "www.instagram.com"
-    path = parsed.path or ""
-    result = f"https://{host}{path}"
-    if is_highlight and parsed.query:
-        result += f"?{parsed.query}"
-    return result
+    if "://" not in raw:
+        raw = "https://" + raw
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return ""
+    if parts.scheme not in {"https", "http"} or parts.netloc.lower() not in _INSTAGRAM_HOSTS:
+        return ""
+    path = parts.path.rstrip("/")
+    query = parts.query if path.startswith("/s/") else ""
+    return urlunsplit(("https", "www.instagram.com", path, query, ""))
 
 
 def is_instagram_media_url(url: str) -> bool:
-    if "instagram.com" not in url.lower():
-        return False
-    return bool(_MEDIA_PATH.search(url))
+    path = urlsplit(clean_instagram_url(url)).path
+    return bool(_POST.fullmatch(path) or _OTHER_MEDIA.fullmatch(path))
+
+
+def instagram_media_key(url: str) -> str:
+    clean = clean_instagram_url(url)
+    post = _POST.fullmatch(urlsplit(clean).path)
+    return post.group(2) if post else clean
+
+
+def instagram_preview_url(url: str) -> str | None:
+    post = _POST.fullmatch(urlsplit(clean_instagram_url(url)).path)
+    if not post:
+        return None
+    kind, shortcode = post.groups()
+    if kind == "reels":
+        kind = "reel"
+    return f"https://kkinstagram.com/{kind}/{shortcode}"
 
 
 def extract_instagram_url(text: str) -> str | None:
-    if not text:
-        return None
-
-    for pattern in (INSTAGRAM_URL_PATTERN, _INSTAGRAM_LOOSE):
-        m = pattern.search(text)
-        if m:
-            return clean_instagram_url(m.group(0))
-
-    if "instagram.com" in text.lower():
-        for m in re.finditer(r"https?://\S+", text):
-            chunk = m.group(0).strip("()[]<>.,!?:;\"'")
-            if "instagram.com" in chunk.lower():
-                return clean_instagram_url(chunk)
-
+    for match in _URL_IN_TEXT.finditer(text or ""):
+        url = clean_instagram_url(match.group())
+        if is_instagram_media_url(url):
+            return url
     return None

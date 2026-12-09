@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 import time
 from pathlib import Path
@@ -247,7 +246,7 @@ async def api_dashboard(_: web.Request) -> web.Response:
     from chat_memory import is_pool_ready
 
     stats = bot_stats.snapshot()
-    ig_active = settings.instagram_is_active()
+    ig_active = not settings.instagram_paused
     ig_paused = settings.instagram_paused
     ig_user_id = None
     if _client is not None and _client.user_id is not None:

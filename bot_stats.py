@@ -29,6 +29,7 @@ class BotStats:
     last_download: DownloadStat | None = None
     recent_downloads: deque[DownloadStat] = field(default_factory=lambda: deque(maxlen=20))
     recent_errors: deque[str] = field(default_factory=lambda: deque(maxlen=15))
+    video_deliveries: dict[str, tuple[int, int]] = field(default_factory=dict)
     _lock: Lock = field(default_factory=Lock, repr=False)
 
     def record_download(self, stat: DownloadStat) -> None:
@@ -46,6 +47,11 @@ class BotStats:
         with self._lock:
             self.messages_processed += 1
 
+    def record_video_delivery(self, method: str, elapsed_ms: int) -> None:
+        with self._lock:
+            count, _ = self.video_deliveries.get(method, (0, 0))
+            self.video_deliveries[method] = (count + 1, elapsed_ms)
+
     def record_error(self, msg: str) -> None:
         with self._lock:
             ts = time.strftime("%H:%M:%S")
@@ -60,6 +66,10 @@ class BotStats:
                 "uptime": f"{hours}ч {mins}м {secs}с",
                 "uptime_seconds": uptime,
                 "messages": self.messages_processed,
+                "video_deliveries": {
+                    method: {"count": count, "last_ms": elapsed}
+                    for method, (count, elapsed) in self.video_deliveries.items()
+                },
                 "ig_attempts": self.instagram_attempts,
                 "ig_success": self.instagram_success,
                 "ig_fail": self.instagram_fail,
