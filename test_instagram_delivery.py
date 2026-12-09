@@ -48,10 +48,10 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         method = self.send.await_args.args[0]
         self.assertIsInstance(method, SendMessage)
         preview = "https://kkinstagram.com/reel/DgqDew5NQvK"
-        self.assertEqual(method.text, "Открыть публикацию\nДонат свину\nДима Очень Красивый")
+        self.assertEqual(method.text, "Донат свину\nДима Очень Красивый")
         self.assertEqual(
             {(e.type, e.extract_from(method.text), e.url) for e in method.entities},
-            {("text_link", "Открыть публикацию", preview), ("text_link", "Донат свину", "https://clck.ru/3UaRGo"),
+            {("text_link", "Донат свину", "https://clck.ru/3UaRGo"),
              ("bold", "Дима Очень Красивый", None), ("italic", "Дима Очень Красивый", None)},
         )
         self.assertEqual(method.reply_parameters.message_id, 21)
@@ -69,8 +69,9 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(chat_handlers, "_AD_UNTIL", date.min):
             await self.post(POST)
         method = self.send.await_args.args[0]
-        self.assertEqual(method.text, "Открыть публикацию\nДонат свину")
-        self.assertEqual([e.url for e in method.entities], ["https://kkinstagram.com/p/Test_Code", "https://clck.ru/3UaRGo"])
+        self.assertEqual(method.text, "Донат свину")
+        self.assertEqual([e.url for e in method.entities], ["https://clck.ru/3UaRGo"])
+        self.assertEqual(method.link_preview_options.url, "https://kkinstagram.com/p/Test_Code")
 
     async def test_redelivered_update_is_ignored_but_a_new_message_gets_a_reply(self):
         await asyncio.gather(self.post(REEL), self.post(REEL))
@@ -103,11 +104,12 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("паузе", self.send.await_args.args[0].text)
         self.assertIsNone(self.stats.last_ig_preview_ms)
 
-    async def test_rejected_preview_falls_back_to_clickable_original(self):
+    async def test_rejected_preview_reports_failure_without_repeating_the_link(self):
         self.send.side_effect = [TelegramBadRequest(SendMessage(chat_id=-10, text="test"), "WEBPAGE_CURL_FAILED"), True]
         await self.post(POST)
         method = self.send.await_args.args[0]
-        self.assertIn(POST, [e.url for e in method.entities])
+        self.assertIn("Превью недоступно.", method.text)
+        self.assertEqual([e.url for e in method.entities if e.url], ["https://clck.ru/3UaRGo"])
         self.assertTrue(method.link_preview_options.is_disabled)
         self.assertEqual(self.send.await_count, 2)
         self.assertIsNone(self.stats.last_ig_preview_ms)

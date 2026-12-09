@@ -219,11 +219,11 @@ async def handle_instagram_link(message: Message, bot: Bot) -> None:
     preview_url = instagram_preview_url(clean_url) or clean_url
     options = LinkPreviewOptions(url=preview_url, prefer_large_media=True, show_above_text=True, is_disabled=False)
     try:
-        await _reply_with_preview(message, preview_url, options)
+        await _reply_with_preview(message, options)
     except TelegramBadRequest as exc:
         if not any(term in exc.message.lower() for term in ("url", "preview", "webpage", "web page")):
             raise
-        await _reply_with_preview(message, clean_url, LinkPreviewOptions(is_disabled=True))
+        await _reply_with_preview(message, LinkPreviewOptions(is_disabled=True))
         bot_stats.record_error("Instagram link preview rejected")
     except TelegramAPIError as exc:
         bot_stats.record_error(f"Instagram link reply failed: {type(exc).__name__}")
@@ -233,8 +233,10 @@ async def handle_instagram_link(message: Message, bot: Bot) -> None:
     await _maybe_send_joke_stickers(message, bot)
 
 
-async def _reply_with_preview(message: Message, url: str, options: LinkPreviewOptions) -> None:
-    lines: list[Text] = [TextLink("Открыть публикацию", url=url), TextLink("Донат свину", url=_DONATION_URL)]
+async def _reply_with_preview(message: Message, options: LinkPreviewOptions) -> None:
+    lines: list[Text] = [TextLink("Донат свину", url=_DONATION_URL)]
+    if options.is_disabled:
+        lines.insert(0, Text("Превью недоступно."))
     if datetime.date.today() <= _AD_UNTIL:
         lines.append(Bold(Italic(_AD_TEXT)))
     content = as_list(*lines).as_kwargs()
