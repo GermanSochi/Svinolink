@@ -40,8 +40,8 @@ _JOKE_TARGET_USERNAMES = frozenset({"dadstudio", "mokoblajek"})
 _JOKE_TARGET_FIRST_NAMES = frozenset({"брабус"})  # штрихкод-username ненадёжен
 _JOKE_EXCLUDE_USERNAMES = frozenset({"notintricate", "svinolink_bot", "gersochi"})
 _joke_sticker_file_ids: list[str] | None = None
-# ЗАМОРОЖЕНО: шуточные стикеры временно отключены. Включить: переменная окружения JOKE_STICKERS_ENABLED=1
-_JOKE_STICKERS_ENABLED = os.environ.get("JOKE_STICKERS_ENABLED", "0").strip() == "1"
+# ЗАМОРОЖЕНО: шуточные стикеры никому не отправляются. Включить обратно: поставить True (переменные окружения не влияют).
+_JOKE_STICKERS_ENABLED = False
 
 from chat_user_log import user_messages_markdown
 from telegram_format import reply_formatted, reply_photo_then_text
