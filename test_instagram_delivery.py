@@ -32,6 +32,7 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.send = self.enterContext(patch.object(type(self.bot), '__call__', new_callable=AsyncMock))
         self.send.side_effect = self.telegram
         self.enterContext(patch.object(settings, 'instagram_paused', False))
+        self.enterContext(patch.object(chat_handlers, '_ad_text', return_value='Донаты приветствуются'))  # текст случайный — в тестах фиксируем
         self.enterContext(patch.object(chat_handlers, 'store'))
         self.enterContext(patch.object(chat_handlers, '_ig_handled', {}))
         self.enterContext(patch.dict(native._next_frame_at, clear=True))
@@ -78,7 +79,7 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(self.stats.last_ig_ack_ms)
             return downloader.InstagramSource(video_url=MP4, direct_connection=True)
         self.primary.side_effect = lookup
-        with patch.object(chat_handlers, '_AD_UNTIL', date.max):
+        with patch.object(chat_handlers, '_AD_UNTIL', date.max), patch.object(chat_handlers, '_ad_text', return_value='Донаты приветствуются'):
             await self.post(REEL + '/?dmpr=tracking')
         status, edit = self.methods
         self.assertIsInstance(status, SendMessage)
@@ -86,10 +87,10 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(edit, EditMessageMedia)
         self.assertEqual((edit.chat_id, edit.message_id), (-10, 71))
         self.assertEqual((edit.media.type, edit.media.media, edit.media.supports_streaming), ('video', MP4, True))
-        self.assertEqual(edit.media.caption, 'Донат свину\n\n──────────\n\nДима Очень Красивый')
+        self.assertEqual(edit.media.caption, 'Донат свину\n\n──────────\n\nДонаты приветствуются')
         self.assertEqual({(e.type, e.extract_from(edit.media.caption), e.url) for e in edit.media.caption_entities},
-                         {('text_link', 'Донат свину', 'https://clck.ru/3UaRGo'), ('blockquote', 'Дима Очень Красивый', None),
-                          ('bold', 'Дима Очень Красивый', None), ('italic', 'Дима Очень Красивый', None)})
+                         {('text_link', 'Донат свину', 'https://clck.ru/3UaRGo'), ('blockquote', 'Донаты приветствуются', None),
+                          ('bold', 'Донаты приветствуются', None), ('italic', 'Донаты приветствуются', None)})
         self.store.cache_video.assert_called_once_with(self.bot.id, 'DgqDew5NQvK', 'cached', '')
         self.reserve.assert_not_awaited()
         self.download.assert_not_awaited()
@@ -137,7 +138,7 @@ class InstagramDeliveryTests(unittest.IsolatedAsyncioTestCase):
             return self.telegram(method)
 
         self.send.side_effect = telegram
-        with patch.object(native, '_FIRST_FRAME_DELAY', 0.001), patch.object(chat_handlers, '_AD_UNTIL', date.max):
+        with patch.object(native, '_FIRST_FRAME_DELAY', 0.001), patch.object(chat_handlers, '_AD_UNTIL', date.max), patch.object(chat_handlers, '_ad_text', return_value='Донаты приветствуются'):
             await asyncio.wait_for(self.post(), 2)
         media = next(m for m in self.methods if isinstance(m, EditMessageMedia))
         final = self.methods[-1]

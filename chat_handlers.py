@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import os
+import random
 import re
 import io
 import time
@@ -19,9 +21,14 @@ from deps import gpt, store
 from chat_examples import chat_examples_markdown
 
 _DONATION_URL = "https://clck.ru/3UaRGo"
-# ── Реклама в подписи: ровно 1 месяц (с 12.11.2026 по 12.12.2026 включительно) ──
-_AD_TEXT = "Дима Очень Красивый"
-_AD_UNTIL = datetime.date(2026, 12, 12)
+# ── Рекламный блок под постом: фирменная фраза бота ──
+# То полная фраза, то по одному слову (полная выпадает чаще).
+_AD_VARIANTS = ("Донаты приветствуются", "Донаты приветствуются", "Донаты", "Приветствуются")
+_AD_UNTIL = datetime.date(2099, 12, 31)  # без срока; прошлая реклама «Дима Очень Красивый» отработала месяц
+
+
+def _ad_text() -> str:
+    return random.choice(_AD_VARIANTS)
 
 
 # ── Шуточные стикеры после IG-поста (только «активные недонатеры») ──
@@ -33,6 +40,8 @@ _JOKE_TARGET_USERNAMES = frozenset({"dadstudio", "mokoblajek"})
 _JOKE_TARGET_FIRST_NAMES = frozenset({"брабус"})  # штрихкод-username ненадёжен
 _JOKE_EXCLUDE_USERNAMES = frozenset({"notintricate", "svinolink_bot", "gersochi"})
 _joke_sticker_file_ids: list[str] | None = None
+# ЗАМОРОЖЕНО: шуточные стикеры временно отключены. Включить: переменная окружения JOKE_STICKERS_ENABLED=1
+_JOKE_STICKERS_ENABLED = os.environ.get("JOKE_STICKERS_ENABLED", "0").strip() == "1"
 
 from chat_user_log import user_messages_markdown
 from telegram_format import reply_formatted, reply_photo_then_text
@@ -96,6 +105,8 @@ async def _resolve_joke_sticker_ids(bot: Bot) -> list[str]:
 async def _maybe_send_joke_stickers(message: Message, bot: Bot) -> None:
     """После успешного IG-поста — 3 стикера. Любая ошибка нефатальна."""
     global _joke_sticker_file_ids
+    if not _JOKE_STICKERS_ENABLED:
+        return
     if not _is_joke_sticker_target(message):
         return
     try:
@@ -237,7 +248,7 @@ async def handle_instagram_link(message: Message, bot: Bot) -> None:
 def _instagram_footer() -> Text:
     lines = [TextLink("Донат свину", url=_DONATION_URL)]
     if datetime.date.today() <= _AD_UNTIL:
-        lines.extend([Text("──────────"), BlockQuote(Bold(Italic(_AD_TEXT)))])
+        lines.extend([Text("──────────"), BlockQuote(Bold(Italic(_ad_text())))])
     return as_list(*lines, sep="\n\n")
 
 
